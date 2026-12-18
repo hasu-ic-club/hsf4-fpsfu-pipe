@@ -26,14 +26,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from floating_point import SfuOp
+
 
 @dataclass(frozen=True)
 class SfuInput:
     op: int
-    opcode: int
+    opcode: SfuOp
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "opcode", SfuOp(self.opcode))
 
     def as_tuple(self) -> tuple[int, int]:
-        return self.op, self.opcode
+        return self.op, int(self.opcode)
 
 
 @dataclass(frozen=True)

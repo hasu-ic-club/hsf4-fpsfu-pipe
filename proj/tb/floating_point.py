@@ -11,23 +11,24 @@
 # AUTHOR:    Onodera Tsusaki
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
-# RELEASE VERSION: 1.0
-# VERSION DESCRIPTION: First Edition
+# RELEASE VERSION: 1.1
+# VERSION DESCRIPTION: Update to support more functions
 #-------------------------------------------------------------------------
 # RELEASES:
 # VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 # 1.0        O. Tsusaki    2026/12/17    First Edition (reused FP codec from
 #                                        HSF3 and added SFU reference model)
+# 1.1        O. Tsusaki    2026/12/19    Update to support more functions.
 #-------------------------------------------------------------------------
 # PURPOSE: Arbitrary-format floating-point codec and high-precision SFU
-#          reference model (exp2, sqrt, rcp, rsqrt) for cocotb verification.
+#          reference model for cocotb verification.
 #
 #-FHDR--------------------------------------------------------------------
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, localcontext
+from decimal import Decimal, ROUND_FLOOR, localcontext
 from enum import Enum, IntEnum
 import math
 import struct
@@ -45,12 +46,13 @@ class FloatingPointRoundingMode(Enum):
 
 
 class SfuOp(IntEnum):
-    """Dynamic SFU opcode matching RTL sfu_op_e."""
+    """Logical SFU operation code (independent of per-DUV RTL pin encoding)."""
 
     EXP2 = 0
     SQRT = 1
     RCP = 2
     RSQRT = 3
+    EXP = 4
 
 
 @dataclass(frozen=True)
@@ -234,7 +236,7 @@ class FloatingPoint:
             return _pred_nan(M, E)
 
         if x.is_infinity():
-            if op == SfuOp.EXP2:
+            if op in (SfuOp.EXP2, SfuOp.EXP):
                 if sign_x == 0:
                     return _pred_inf(M, E, 0, div_zero=0)
                 return _pred_zero(M, E, 0)
@@ -249,7 +251,7 @@ class FloatingPoint:
             return _pred_nan(M, E)
 
         if x.is_zero():
-            if op == SfuOp.EXP2:
+            if op in (SfuOp.EXP2, SfuOp.EXP):
                 return _round_pow2_exact(M, E, 0, 0, rounding_mode, en_daz_ftz)
             if op == SfuOp.SQRT:
                 return _pred_zero(M, E, sign_x)
@@ -310,6 +312,40 @@ class FloatingPoint:
                 y_abs = (x_dec * Decimal(2).ln()).exp()
                 return _pack_positive_decimal(
                     M, E, res_sign, y_abs, rounding_mode, en_daz_ftz
+                )
+
+            if op == SfuOp.EXP:
+                # Early saturation guard before constructing huge powers of two
+                sat_exp_bound = max(
+                    abs(x.MAXIMUM_EXP) + 4,
+                    abs(x.MINIMUM_SUBNORMALIZED_EXP) + 4,
+                ).bit_length() + 1
+                if unbiased_e >= sat_exp_bound:
+                    if sign_x == 0:
+                        return _pred_overflow(M, E, 0, rounding_mode)
+                    return _pred_underflow(
+                        M, E, 0, rounding_mode, en_daz_ftz
+                    )
+
+                # Factor e^x = 2^(x / ln 2) = 2^n * e^(r * ln 2) with r in [0, 1)
+                ctx.prec = max(SFU_REF_DEC_PREC, 80)
+                ln2 = Decimal(2).ln()
+                z_dec = x.to_decimal() / ln2
+
+                ovfl_lim = Decimal(x.MAXIMUM_EXP + 4)
+                udfl_lim = Decimal(x.MINIMUM_SUBNORMALIZED_EXP - 4)
+                if z_dec > ovfl_lim:
+                    return _pred_overflow(M, E, 0, rounding_mode)
+                if z_dec < udfl_lim:
+                    return _pred_underflow(
+                        M, E, 0, rounding_mode, en_daz_ftz
+                    )
+
+                n_int = int(z_dec.to_integral_value(rounding=ROUND_FLOOR))
+                r_dec = z_dec - Decimal(n_int)
+                g_val = (r_dec * ln2).exp()
+                return _pack_factored_decimal(
+                    M, E, 0, g_val, n_int, rounding_mode, en_daz_ftz
                 )
 
             # Factor SQRT, RCP, and RSQRT as 2^e_base * g(f)

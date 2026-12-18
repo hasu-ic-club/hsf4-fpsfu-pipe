@@ -11,16 +11,19 @@
 # AUTHOR:    Onodera Tsusaki
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
-# RELEASE VERSION: 0.1
-# VERSION DESCRIPTION: First Edition
+# RELEASE VERSION: 0.2
+# VERSION DESCRIPTION: Supported custom curve, function and generation presets
 #-------------------------------------------------------------------------
 # RELEASES:
 # VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 # 0.1        O. Tsusaki    2026/12/16    First Edition
+# 0.2        O. Tsusaki    2026/12/19    Supported custom curve, function and
+#                                        generation presets.
 #-------------------------------------------------------------------------
-# PURPOSE: Script to generate Minimax (Remez) LUT coefficient.
-#          This script can also evaluate the bit-accurate error of the LUT,
-#          and export the HDL packages for hsf4_fpsfu_pipe.
+# PURPOSE: Script to generate Minimax (Remez) LUT coefficients and evaluate
+#          bit-accurate fixed-point ULP error. 
+#          Inspect prefix address maps and export HDL packages / 
+#          external ROM images for HSF4-family IPs.
 #
 #-FHDR--------------------------------------------------------------------
 
@@ -28,130 +31,55 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from decimal import Decimal, getcontext
-from enum import IntEnum
+from decimal import Decimal
 from pathlib import Path
 import sys
-from typing import Callable
+
+# Ensure sibling scripts (lut_funcs.py) are importable regardless of CWD
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from lut_funcs import (  # noqa: E402
+    CURVE_REGISTRY,
+    DEC_HALF,
+    DEC_ONE,
+    DEC_TWO,
+    DEC_ZERO,
+    DEFAULT_GUARD_BITS,
+    FUNC_REGISTRY,
+    MAX_MANTISSA_WIDTH,
+    MIN_GUARD_BITS,
+    MIN_MANTISSA_WIDTH,
+    PRESET_REGISTRY,
+    CurveSpec,
+    LutProfile,
+    LutRegion,
+    PolyType,
+    TierSpec,
+    build_custom_profile,
+    find_root_newton_bisect,
+    get_curve_spec,
+    get_preset_profile,
+    load_extra_funcs_module,
+    validate_curve_hardware_bounds,
+)
 
 # LICENSE for generated verilog files
-LICENSE : str = "\n".join([ 
-    "// Copyright 2025-2026 Hasunosora IC Design Club",
-    "// SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1",
-    "//",
-    "// Licensed under the Solderpad Hardware License v 2.1 (the \"License\");",
-    "// you may not use this file except in compliance with the License, or,",
-    "// at your option, the Apache License version 2.0.",
-    "// You may obtain a copy of the License at",
-    "// https://solderpad.org/licenses/SHL-2.1/"
-])
-
-# High-precision arithmetic context for exact reference & Remez fitting
-getcontext().prec = 50
-
-DEC_ZERO = Decimal(0)
-DEC_HALF = Decimal("0.5")
-DEC_ONE = Decimal(1)
-DEC_TWO = Decimal(2)
-DEC_LN2 = DEC_TWO.ln()
-DEC_SQRT2 = DEC_TWO.sqrt()
-
-MIN_MANTISSA_WIDTH = 1
-MAX_MANTISSA_WIDTH = 23
-DEFAULT_GUARD_BITS = 4
-MIN_GUARD_BITS = 4
-
-
-class PolyType(IntEnum):
-    """Polynomial approximation degree matching RTL lut_poly_type_e."""
-
-    AUTO = 0
-    LINEAR = 1
-    QUADRATIC = 2
-
-
-class CurveId(IntEnum):
-    """6-curve prefix-packed LUT layout (4 * (2 ^ k) total entries).
-
-    For k >= 2, rsqrt_even and rsqrt_odd use a non-uniform split at u = 0.5:
-      00   + k bits     : RCP        [0.0, 1.0), 2 ^ k       entries (k_eff = k)
-      010  + (k-1) bits : RSQRT_EVEN [0.0, 0.5), 2 ^ (k - 1) entries (k_eff = k)
-      011  + (k-1) bits : RSQRT_ODD  [0.0, 0.5), 2 ^ (k - 1) entries (k_eff = k)
-      1000 + (k-2) bits : RSQRT_EVEN [0.5, 1.0), 2 ^ (k - 2) entries (k_eff = k - 1)
-      1001 + (k-2) bits : RSQRT_ODD  [0.5, 1.0), 2 ^ (k - 2) entries (k_eff = k - 1)
-      101  + (k-1) bits : EXP2       [0.0, 1.0), 2 ^ (k - 1) entries (k_eff = k - 1)
-      110  + (k-1) bits : SQRT_EVEN  [0.0, 1.0), 2 ^ (k - 1) entries (k_eff = k - 1)
-      111  + (k-1) bits : SQRT_ODD   [0.0, 1.0), 2 ^ (k - 1) entries (k_eff = k - 1)
-    """
-
-    RCP = 0         # g(u) = 2 / (1 + u)
-    RSQRT_EVEN = 1  # g(u) = 2 / sqrt(1 + u)
-    RSQRT_ODD = 2   # g(u) = sqrt(2) / sqrt(1 + u)
-    EXP2 = 3        # g(u) = 2 ^ u
-    SQRT_EVEN = 4   # g(u) = sqrt(1 + u)
-    SQRT_ODD = 5    # g(u) = sqrt(2 * (1 + u))
-
-
-CURVE_NAMES: dict[CurveId, str] = {
-    CurveId.RCP: "rcp",
-    CurveId.RSQRT_EVEN: "rsqrt_even",
-    CurveId.RSQRT_ODD: "rsqrt_odd",
-    CurveId.EXP2: "exp2",
-    CurveId.SQRT_EVEN: "sqrt_even",
-    CurveId.SQRT_ODD: "sqrt_odd",
-}
-
-
-@dataclass(frozen=True)
-class LutRegion:
-    """Contiguous ROM address region for one curve sub-domain."""
-
-    curve: CurveId
-    u_start: Decimal    # Sub-domain start in [0, 1)
-    depth_shift: int    # 0 for full-depth (k_eff = k), 1 for half-depth (k_eff = k - 1)
-    entry_count: int    # Number of ROM entries in this region
-
-
-# This is for HSF4 built-in LUT 
-@dataclass(frozen=True)
-class TierSpec:
-    """Built-in LUT tier specification covering a range of MANTISSA_WIDTH."""
-
-    tier_id: int
-    name: str
-    min_mantissa: int
-    max_mantissa: int
-    depth_exp2: int
-    poly_type: PolyType
-    guard_bits: int = DEFAULT_GUARD_BITS
-
-
-BUILTIN_TIERS: tuple[TierSpec, ...] = (
-    TierSpec(
-        tier_id=0,
-        name="TIER0",
-        min_mantissa=1,
-        max_mantissa=7,
-        depth_exp2=4,
-        poly_type=PolyType.LINEAR,
-    ),
-    TierSpec(
-        tier_id=1,
-        name="TIER1",
-        min_mantissa=8,
-        max_mantissa=11,
-        depth_exp2=6,
-        poly_type=PolyType.LINEAR,
-    ),
-    TierSpec(
-        tier_id=2,
-        name="TIER2",
-        min_mantissa=12,
-        max_mantissa=23,
-        depth_exp2=7,
-        poly_type=PolyType.QUADRATIC,
-    ),
+LICENSE: str = "\n".join(
+    [
+        "// Copyright 2025-2026 Hasunosora IC Design Club",
+        "// SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1",
+        "//",
+        "// Licensed under the Solderpad Hardware License v 2.1 (the \"License\");",
+        "// you may not use this file except in compliance with the License, or,",
+        "// at your option, the Apache License version 2.0.",
+        "// You may obtain a copy of the License at",
+        "// https://solderpad.org/licenses/SHL-2.1/",
+    ]
 )
+
+DEFAULT_PRESET = "hsf4"
 
 
 @dataclass(frozen=True)
@@ -164,8 +92,8 @@ class LutGeometry:
     guard_bits: int      # Internal fractional guard bits G
 
     frac_width: int      # Internal fractional width W_F = M + G
-    addr_width: int      # LUT address width = 2 + k
-    total_entries: int   # Total LUT entries = 4 * (2 ^ k)
+    addr_width: int      # LUT address width = ceil(log2(total_entries))
+    total_entries: int   # Total LUT entries across all active regions
 
     delta_width: int     # Centered residual width (signed)
     sq_in_width: int     # Truncated squarer input width (0 when LINEAR)
@@ -178,12 +106,15 @@ class LutGeometry:
     c2_width: int        # Quadratic coeff c2 total width (signed Q3.F2; 0 when LINEAR)
     data_width: int      # Packed LUT word width = c0 + c1 + c2
 
+    profile: LutProfile
+    regions: tuple[LutRegion, ...]
+
 
 @dataclass(frozen=True)
 class QuantizedEntry:
     """Quantized fixed-point polynomial coefficients for a single segment."""
 
-    curve: CurveId
+    curve: str
     segment: int
     c0_u: int   # Unsigned Q0.W_F representing (c0 - 1.0) * (2 ^ W_F)
     c1_s: int   # Signed Q3.F1 representing (2 ^ shift) * c1 * (2 ^ F1)
@@ -195,7 +126,7 @@ class QuantizedEntry:
 class CurveErrorStats:
     """Bit-accurate error statistics for one normalized curve."""
 
-    curve: CurveId
+    curve: str
     max_pre_round_ulp: float
     max_rne_ulp: float
     max_directed_ulp: float
@@ -204,17 +135,24 @@ class CurveErrorStats:
     samples: int
 
 
-def select_builtin_tier(mantissa_width: int) -> TierSpec:
-    """Return the built-in LUT tier for a given MANTISSA_WIDTH."""
+def select_builtin_tier(
+    mantissa_width: int,
+    profile: LutProfile | None = None,
+) -> TierSpec:
+    """Return the built-in LUT tier for a given MANTISSA_WIDTH and profile."""
     if not (MIN_MANTISSA_WIDTH <= mantissa_width <= MAX_MANTISSA_WIDTH):
         raise ValueError(
             f"MANTISSA_WIDTH must be in [{MIN_MANTISSA_WIDTH}, {MAX_MANTISSA_WIDTH}], "
             f"got {mantissa_width}"
         )
-    for tier in BUILTIN_TIERS:
+    active_profile = profile if profile is not None else get_preset_profile(DEFAULT_PRESET)
+    for tier in active_profile.tiers:
         if tier.min_mantissa <= mantissa_width <= tier.max_mantissa:
             return tier
-    raise ValueError(f"No built-in tier covers MANTISSA_WIDTH={mantissa_width}")
+    raise ValueError(
+        f"No built-in tier in profile {active_profile.name!r} covers "
+        f"MANTISSA_WIDTH={mantissa_width}"
+    )
 
 
 def compute_lut_geometry(
@@ -222,9 +160,18 @@ def compute_lut_geometry(
     depth_exp2: int = 0,
     poly_type: PolyType = PolyType.AUTO,
     guard_bits: int = DEFAULT_GUARD_BITS,
+    profile: LutProfile | None = None,
+    preset: str | None = None,
 ) -> LutGeometry:
     """Compute exact LUT and datapath bit widths matching hsf4_typedef_pkg."""
-    tier = select_builtin_tier(mantissa_width)
+    if profile is not None and preset is not None:
+        raise ValueError("Specify at most one of 'profile' and 'preset'")
+    if profile is None:
+        active_profile = get_preset_profile(preset or DEFAULT_PRESET)
+    else:
+        active_profile = profile
+
+    tier = select_builtin_tier(mantissa_width, profile=active_profile)
     eff_k = tier.depth_exp2 if depth_exp2 == 0 else depth_exp2
     eff_poly = tier.poly_type if poly_type == PolyType.AUTO else poly_type
     eff_guard = guard_bits
@@ -238,9 +185,11 @@ def compute_lut_geometry(
             f"guard_bits must be >= {MIN_GUARD_BITS}, got {eff_guard}"
         )
 
+    regions = active_profile.build_regions(eff_k)
+    total_entries = sum(region.entry_count for region in regions)
+    addr_width = max((total_entries - 1).bit_length(), 1)
+
     frac_width = mantissa_width + eff_guard
-    addr_width = 2 + eff_k
-    total_entries = 4 * (1 << eff_k)
 
     # Cap delta width at 18 bits when G == 4
     if guard_bits == DEFAULT_GUARD_BITS and (frac_width - eff_k) > 18:
@@ -266,7 +215,7 @@ def compute_lut_geometry(
 
     if eff_poly == PolyType.QUADRATIC:
         c2_frac_width = max(frac_width - 2 * eff_k - 2, 1)
-        c2_width = c2_frac_width + 3  # Signed Q3.F2 in [-4, 4) (negative for sqrt)
+        c2_width = c2_frac_width + 3  # Signed Q3.F2 in [-4, 4)
     else:
         c2_frac_width = 0
         c2_width = 0
@@ -289,118 +238,9 @@ def compute_lut_geometry(
         c2_frac_width=c2_frac_width,
         c2_width=c2_width,
         data_width=data_width,
+        profile=active_profile,
+        regions=regions,
     )
-
-
-def build_lut_regions(geom: LutGeometry) -> tuple[LutRegion, ...]:
-    """Return ordered ROM address regions matching RTL prefix packing."""
-    k = geom.depth_exp2
-    full_cnt = 1 << k
-    half_cnt = 1 << (k - 1)
-
-    if k >= 2:
-        quarter_cnt = 1 << (k - 2)
-        return (
-            LutRegion(CurveId.RCP, DEC_ZERO, 0, full_cnt),
-            LutRegion(CurveId.RSQRT_EVEN, DEC_ZERO, 0, half_cnt),
-            LutRegion(CurveId.RSQRT_ODD, DEC_ZERO, 0, half_cnt),
-            LutRegion(CurveId.RSQRT_EVEN, DEC_HALF, 1, quarter_cnt),
-            LutRegion(CurveId.RSQRT_ODD, DEC_HALF, 1, quarter_cnt),
-            LutRegion(CurveId.EXP2, DEC_ZERO, 1, half_cnt),
-            LutRegion(CurveId.SQRT_EVEN, DEC_ZERO, 1, half_cnt),
-            LutRegion(CurveId.SQRT_ODD, DEC_ZERO, 1, half_cnt),
-        )
-
-    # Fallback uniform layout for k == 1 (8 total entries)
-    return (
-        LutRegion(CurveId.RCP, DEC_ZERO, 0, full_cnt),
-        LutRegion(CurveId.RSQRT_EVEN, DEC_ZERO, 0, full_cnt),
-        LutRegion(CurveId.RSQRT_ODD, DEC_ZERO, 1, half_cnt),
-        LutRegion(CurveId.EXP2, DEC_ZERO, 1, half_cnt),
-        LutRegion(CurveId.SQRT_EVEN, DEC_ZERO, 1, half_cnt),
-        LutRegion(CurveId.SQRT_ODD, DEC_ZERO, 1, half_cnt),
-    )
-
-
-def eval_curve(curve: CurveId, u: Decimal) -> Decimal:
-    """Evaluate exact target function g(u) on u in [0, 1]."""
-    one_plus_u = DEC_ONE + u
-    if curve == CurveId.RCP:
-        return DEC_TWO / one_plus_u
-    if curve == CurveId.RSQRT_EVEN:
-        return DEC_TWO / one_plus_u.sqrt()
-    if curve == CurveId.RSQRT_ODD:
-        return DEC_SQRT2 / one_plus_u.sqrt()
-    if curve == CurveId.EXP2:
-        return (u * DEC_LN2).exp()
-    if curve == CurveId.SQRT_EVEN:
-        return one_plus_u.sqrt()
-    if curve == CurveId.SQRT_ODD:
-        return DEC_SQRT2 * one_plus_u.sqrt()
-    raise ValueError(f"Unknown curve: {curve}")
-
-
-def eval_curve_deriv(curve: CurveId, u: Decimal) -> Decimal:
-    """Evaluate exact first derivative g'(u) on u in [0, 1]."""
-    one_plus_u = DEC_ONE + u
-    if curve == CurveId.RCP:
-        return -DEC_TWO / (one_plus_u * one_plus_u)
-    if curve == CurveId.RSQRT_EVEN:
-        return -DEC_ONE / (one_plus_u * one_plus_u.sqrt())
-    if curve == CurveId.RSQRT_ODD:
-        return -(DEC_SQRT2 * DEC_HALF) / (one_plus_u * one_plus_u.sqrt())
-    if curve == CurveId.EXP2:
-        return DEC_LN2 * (u * DEC_LN2).exp()
-    if curve == CurveId.SQRT_EVEN:
-        return DEC_HALF / one_plus_u.sqrt()
-    if curve == CurveId.SQRT_ODD:
-        return (DEC_SQRT2 * DEC_HALF) / one_plus_u.sqrt()
-    raise ValueError(f"Unknown curve: {curve}")
-
-
-def eval_curve_deriv2(curve: CurveId, u: Decimal) -> Decimal:
-    """Evaluate exact second derivative g''(u) on u in [0, 1]."""
-    one_plus_u = DEC_ONE + u
-    if curve == CurveId.RCP:
-        return Decimal(4) / (one_plus_u * one_plus_u * one_plus_u)
-    if curve == CurveId.RSQRT_EVEN:
-        return Decimal("1.5") / (one_plus_u * one_plus_u * one_plus_u.sqrt())
-    if curve == CurveId.RSQRT_ODD:
-        return (
-            Decimal("0.75")
-            * DEC_SQRT2
-            / (one_plus_u * one_plus_u * one_plus_u.sqrt())
-        )
-    if curve == CurveId.EXP2:
-        return DEC_LN2 * DEC_LN2 * (u * DEC_LN2).exp()
-    if curve == CurveId.SQRT_EVEN:
-        return -Decimal("0.25") / (one_plus_u * one_plus_u.sqrt())
-    if curve == CurveId.SQRT_ODD:
-        return -(Decimal("0.25") * DEC_SQRT2) / (one_plus_u * one_plus_u.sqrt())
-    raise ValueError(f"Unknown curve: {curve}")
-
-
-def eval_curve_inv_deriv(curve: CurveId, slope: Decimal) -> Decimal:
-    """Solve g'(u) = slope for u in [0, 1]."""
-    if curve == CurveId.RCP:
-        return (-DEC_TWO / slope).sqrt() - DEC_ONE
-    if curve == CurveId.RSQRT_EVEN:
-        # (-1 / slope) = (1 + u) ^ (3 / 2) => 1 + u = (-1 / slope) ^ (2 / 3)
-        base = -DEC_ONE / slope
-        return (base.ln() * Decimal(2) / Decimal(3)).exp() - DEC_ONE
-    if curve == CurveId.RSQRT_ODD:
-        # (-sqrt(2) / (2 * slope)) = (1 + u) ^ (3 / 2)
-        base = -(DEC_SQRT2 * DEC_HALF) / slope
-        return (base.ln() * Decimal(2) / Decimal(3)).exp() - DEC_ONE
-    if curve == CurveId.EXP2:
-        return (slope / DEC_LN2).ln() / DEC_LN2
-    if curve == CurveId.SQRT_EVEN:
-        # 1 / (2 * sqrt(1 + u)) = slope => 1 + u = 1 / (4 * slope ^ 2)
-        return DEC_ONE / (Decimal(4) * slope * slope) - DEC_ONE
-    if curve == CurveId.SQRT_ODD:
-        # sqrt(2) / (2 * sqrt(1 + u)) = slope => 1 + u = 1 / (2 * slope ^ 2)
-        return DEC_ONE / (DEC_TWO * slope * slope) - DEC_ONE
-    raise ValueError(f"Unknown curve: {curve}")
 
 
 def _solve_linear_system(
@@ -432,61 +272,19 @@ def _solve_linear_system(
     return [aug[i][size] for i in range(size)]
 
 
-def _find_root_newton_bisect(
-    func: Callable[[Decimal], Decimal],
-    dfunc: Callable[[Decimal], Decimal],
-    left: Decimal,
-    right: Decimal,
-    tol: Decimal = Decimal("1e-36"),
-    max_iters: int = 30,
-) -> Decimal:
-    """Newton-Raphson with bisection fallback on [left, right]."""
-    f_left = func(left)
-    lo = left
-    hi = right
-    x_cur = (lo + hi) * DEC_HALF
-
-    for _ in range(max_iters):
-        f_val = func(x_cur)
-        if abs(f_val) <= tol or (hi - lo) <= tol:
-            return x_cur
-
-        # Narrow root interval
-        if (f_left > DEC_ZERO) == (f_val > DEC_ZERO):
-            lo = x_cur
-            f_left = f_val
-        else:
-            hi = x_cur
-
-        # Try Newton step; fall back to bisection if outside interval
-        df_val = dfunc(x_cur)
-        if df_val != DEC_ZERO:
-            x_next = x_cur - f_val / df_val
-            if lo < x_next < hi:
-                if abs(x_next - x_cur) <= tol:
-                    return x_next
-                x_cur = x_next
-                continue
-
-        x_cur = (lo + hi) * DEC_HALF
-
-    return x_cur
-
-
 def fit_minimax_linear(
-    curve: CurveId,
+    curve: CurveSpec,
     seg_lo: Decimal,
     seg_hi: Decimal,
 ) -> tuple[Decimal, Decimal]:
     """Compute exact degree-1 minimax polynomial centered at segment midpoint."""
-    # Secant slope across [seg_lo, seg_hi] and tangent point with matching slope
     mid = (seg_lo + seg_hi) * DEC_HALF
-    y_lo = eval_curve(curve, seg_lo)
-    y_hi = eval_curve(curve, seg_hi)
+    y_lo = curve.eval(seg_lo)
+    y_hi = curve.eval(seg_hi)
     c1 = (y_hi - y_lo) / (seg_hi - seg_lo)
 
-    u_tan = eval_curve_inv_deriv(curve, c1)
-    y_tan = eval_curve(curve, u_tan)
+    u_tan = curve.inv_deriv(c1, seg_lo, seg_hi)
+    y_tan = curve.eval(u_tan)
 
     # Average secant and tangent intercepts at segment midpoint
     c0_sec = y_lo + c1 * (mid - seg_lo)
@@ -497,7 +295,7 @@ def fit_minimax_linear(
 
 
 def fit_minimax_quadratic(
-    curve: CurveId,
+    curve: CurveSpec,
     seg_lo: Decimal,
     seg_hi: Decimal,
     max_iters: int = 12,
@@ -523,29 +321,21 @@ def fit_minimax_quadratic(
             ]
             for idx, x_val in enumerate(nodes)
         ]
-        rhs = [eval_curve(curve, mid + x_val) for x_val in nodes]
+        rhs = [curve.eval(mid + x_val) for x_val in nodes]
         c0, c1, c2, _err = _solve_linear_system(matrix, rhs)
 
-        # Interior extrema satisfy e'(x) = g'(mid + x) - c1 - 2 * c2 * x = 0.
-        # Because g''' has constant sign on [0, 1], e''(x) = g''(mid + x) - 2 * c2
-        # is monotonic and splits (-half_h, +half_h) into two halves, each
-        # containing one interior extremum.
         def err_deriv(x_val: Decimal) -> Decimal:
-            return (
-                eval_curve_deriv(curve, mid + x_val)
-                - c1
-                - DEC_TWO * c2 * x_val
-            )
+            return curve.deriv(mid + x_val) - c1 - DEC_TWO * c2 * x_val
 
         def err_deriv2(x_val: Decimal) -> Decimal:
-            return eval_curve_deriv2(curve, mid + x_val) - DEC_TWO * c2
+            return curve.deriv2(mid + x_val) - DEC_TWO * c2
 
         # Locate inflection point where e''(x) = 0, then solve each side
-        x_inflect = _find_root_newton_bisect(
+        x_inflect = find_root_newton_bisect(
             err_deriv2,
             lambda x_val: (
-                eval_curve_deriv2(curve, mid + x_val + Decimal("1e-18"))
-                - eval_curve_deriv2(curve, mid + x_val)
+                curve.deriv2(mid + x_val + Decimal("1e-18"))
+                - curve.deriv2(mid + x_val)
             )
             * Decimal("1e18"),
             -half_h,
@@ -560,18 +350,16 @@ def fit_minimax_quadratic(
         ) == (d_hi > DEC_ZERO):
             break
 
-        root_left = _find_root_newton_bisect(
+        root_left = find_root_newton_bisect(
             err_deriv, err_deriv2, -half_h, x_inflect
         )
-        root_right = _find_root_newton_bisect(
+        root_right = find_root_newton_bisect(
             err_deriv, err_deriv2, x_inflect, half_h
         )
 
         # Update nodes and check convergence
         new_nodes = [-half_h, root_left, root_right, half_h]
-        delta_max = max(
-            abs(new_nodes[i] - nodes[i]) for i in range(4)
-        )
+        delta_max = max(abs(new_nodes[i] - nodes[i]) for i in range(4))
         nodes = new_nodes
         if delta_max < Decimal("1e-34"):
             break
@@ -651,20 +439,7 @@ def eval_hw_poly_fixed(
     delta_raw: int,
     delta_lsb: int = 0,
 ) -> int:
-    """Fixed-point polynomial evaluation model.
-
-    Args:
-        geom: Active LUT & datapath geometry.
-        c0_u: Unsigned Q0.W_F stored c0 (implicit leading 1.xxx).
-        c1_s: Signed Q3.F1 pre-scaled stored c1.
-        c2_s: Signed Q3.F2 pre-scaled stored c2 (unused when LINEAR).
-        delta_raw: Unsigned DELTA_W-bit segment residual in [0, 2^DELTA_W).
-        delta_lsb: Optional 1-bit sub-LSB of residual folded into c0.
-
-    Returns:
-        Unsigned fixed-point polynomial value scaled by 2^W_F (Q2.W_F).
-    """
-    # Centered residual: invert MSB -> signed integer in [-2 ^ (D - 1), 2 ^ (D - 1) - 1]
+    """Fixed-point polynomial evaluation model matching RTL Stage II-IV."""
     half_d = 1 << (geom.delta_width - 1)
     delta_s = delta_raw - half_d
 
@@ -680,20 +455,14 @@ def eval_hw_poly_fixed(
 
     # Quadratic term: truncated squarer + signed multiply
     if geom.poly_type == PolyType.QUADRATIC:
-        # Take top SQ_IN_W signed bits of delta_s
         in_drop = geom.delta_width - geom.sq_in_width
         delta_sq_in = delta_s >> in_drop
 
-        # Square is in [0, 2 ^ (2 * (SQ_IN_W - 1))], scale 2 ^ (-2 * (k + SQ_IN_W))
         sq_full = delta_sq_in * delta_sq_in
-
-        # Keep top SQ_OUT_W bits representing delta ^ 2 in [0, 2 ^ (-2 * (k + 1))]
-        # Max value 2 ^ (2 * (SQ_IN_W - 1)) fits in (2 * SQ_IN_W - 1) bits
         sq_full_bits = 2 * geom.sq_in_width - 1
         sq_drop = max(sq_full_bits - geom.sq_out_width, 0)
         delta_sq = sq_full >> sq_drop
 
-        # Scale of delta_sq is 2 ^ -(2 * (k + SQ_IN_W) - sq_drop)
         sq_frac = 2 * (geom.depth_exp2 + geom.sq_in_width) - sq_drop
         p2_raw = c2_s * delta_sq
         p2_shift = (geom.c2_frac_width + sq_frac) - geom.frac_width
@@ -704,17 +473,16 @@ def eval_hw_poly_fixed(
 
 def _curve_residual_spec(
     geom: LutGeometry,
-    curve: CurveId,
+    curve: CurveSpec,
     k_eff: int,
 ) -> tuple[tuple[int, ...], tuple[Decimal, ...]]:
     """Return active delta_lsb values and worst-case sub-LSB u tails for a curve."""
-    u_src_bits = geom.frac_width if curve == CurveId.EXP2 else geom.mantissa_width
+    u_src_bits = geom.frac_width if curve.continuous_u else geom.mantissa_width
     has_lsb = (k_eff + geom.delta_width) < u_src_bits
     lsb_vals: tuple[int, ...] = (0, 1) if has_lsb else (0,)
     eff_bits = k_eff + geom.delta_width + int(has_lsb)
 
-    if curve == CurveId.EXP2:
-        # Real-valued x -> continuous u tail in [0, 2 ^ -eff_bits)
+    if curve.continuous_u:
         sub_step = DEC_ONE / Decimal(1 << eff_bits)
         return lsb_vals, (DEC_ZERO, sub_step)
 
@@ -727,7 +495,7 @@ def _curve_residual_spec(
 
 def _polish_segment_coeffs(
     geom: LutGeometry,
-    curve: CurveId,
+    curve: CurveSpec,
     u_lo: Decimal,
     k_eff: int,
     c0_u: int,
@@ -739,7 +507,6 @@ def _polish_segment_coeffs(
     delta_count = 1 << geom.delta_width
     scale_wf = Decimal(1 << geom.frac_width)
 
-    # Dense sample points including endpoints and evenly spaced interior points
     sample_step = max(delta_count // 32, 1)
     sample_deltas = list(range(0, delta_count, sample_step))
     if (delta_count - 1) not in sample_deltas:
@@ -749,18 +516,16 @@ def _polish_segment_coeffs(
     delta_scale = Decimal(1 << (k_eff + geom.delta_width))
     lsb_step = DEC_ONE / Decimal(1 << (k_eff + geom.delta_width + 1))
 
-    # Precompute exact reference values at sampled residual and sub-LSB tail points
     ref_vals: list[tuple[int, int, Decimal]] = []
     for d_raw in sample_deltas:
         for d_lsb in lsb_vals:
             for tail in sub_tails:
-                # Skip exact u == 0 points handled by exact_pow2 bypass
                 if (
                     u_lo == DEC_ZERO
                     and d_raw == 0
                     and d_lsb == 0
                     and tail == DEC_ZERO
-                    and curve not in (CurveId.RSQRT_ODD, CurveId.SQRT_ODD)
+                    and curve.skip_u0_exact
                 ):
                     continue
 
@@ -771,12 +536,11 @@ def _polish_segment_coeffs(
                     + tail
                 )
                 if u_val <= DEC_ONE:
-                    ref_vals.append((d_raw, d_lsb, eval_curve(curve, u_val) * scale_wf))
+                    ref_vals.append((d_raw, d_lsb, curve.eval(u_val) * scale_wf))
 
     if not ref_vals:
         return c0_u, c1_s, c2_s
 
-    # Pick c0 offset in [-8, +8] that minimizes peak fixed-point error
     best_c0 = c0_u
     best_err = Decimal("1e99")
     for cand_offset in range(-8, 9):
@@ -799,7 +563,7 @@ def _polish_segment_coeffs(
 
 
 def generate_lut_table(geom: LutGeometry) -> list[QuantizedEntry]:
-    """Generate full 6-curve prefix-packed quantized LUT table."""
+    """Generate quantized LUT table for all regions in geom."""
     entries: list[QuantizedEntry] = []
 
     scale_c0 = Decimal(1 << geom.c0_width)
@@ -812,8 +576,8 @@ def generate_lut_table(geom: LutGeometry) -> list[QuantizedEntry]:
     c2_min = -(1 << (geom.c2_width - 1)) if geom.c2_width > 0 else 0
     c2_max = (1 << (geom.c2_width - 1)) - 1 if geom.c2_width > 0 else 0
 
-    for region in build_lut_regions(geom):
-        curve = region.curve
+    for region in geom.regions:
+        curve = get_curve_spec(region.curve)
         shift = region.depth_shift
         k_eff = geom.depth_exp2 - shift
         h_dec = DEC_ONE / Decimal(1 << k_eff)
@@ -829,7 +593,6 @@ def generate_lut_table(geom: LutGeometry) -> list[QuantizedEntry]:
             seg_lo = region.u_start + Decimal(seg) * h_dec
             seg_hi = seg_lo + h_dec
 
-            # Fit continuous minimax polynomial on [seg_lo, seg_hi]
             if geom.poly_type == PolyType.LINEAR:
                 c0_dec, c1_dec = fit_minimax_linear(curve, seg_lo, seg_hi)
                 c2_dec = DEC_ZERO
@@ -838,11 +601,9 @@ def generate_lut_table(geom: LutGeometry) -> list[QuantizedEntry]:
                     curve, seg_lo, seg_hi
                 )
 
-            # Center one-sided residual truncation bias when sub-LSB tail is non-zero
             if half_tail > DEC_ZERO:
                 c0_dec += half_tail * c1_dec
 
-            # Quantize and clamp coefficients to target bit widths
             c0_u = round_nearest_int((c0_dec - DEC_ONE) * scale_c0)
             c1_s = round_nearest_int(c1_dec * c1_mult * scale_c1)
             c2_s = (
@@ -855,7 +616,6 @@ def generate_lut_table(geom: LutGeometry) -> list[QuantizedEntry]:
             c1_s = max(c1_min, min(c1_max, c1_s))
             c2_s = max(c2_min, min(c2_max, c2_s))
 
-            # Adjust c0 for fixed-point truncation error, then pack entry
             c0_u, c1_s, c2_s = _polish_segment_coeffs(
                 geom, curve, seg_lo, k_eff, c0_u, c1_s, c2_s
             )
@@ -863,7 +623,7 @@ def generate_lut_table(geom: LutGeometry) -> list[QuantizedEntry]:
             packed = pack_entry(geom, c0_u, c1_s, c2_s)
             entries.append(
                 QuantizedEntry(
-                    curve=curve,
+                    curve=region.curve,
                     segment=seg,
                     c0_u=c0_u,
                     c1_s=c1_s,
@@ -887,6 +647,7 @@ def truncate_tier_table(
         depth_exp2=src_geom.depth_exp2,
         poly_type=src_geom.poly_type,
         guard_bits=src_geom.guard_bits,
+        profile=src_geom.profile,
     )
 
     c0_shift = src_geom.c0_width - dst_geom.c0_width
@@ -958,31 +719,33 @@ def evaluate_lut_errors(
     entries: list[QuantizedEntry],
     samples_per_segment: int = 32,
 ) -> list[CurveErrorStats]:
-    """Run ULP error evaluation across all 6 normalized curves."""
+    """Run ULP error evaluation across all active curves in geom."""
     mant_scale = Decimal(1 << geom.mantissa_width)
     delta_count = 1 << geom.delta_width
 
-    # Per-curve accumulators (rsqrt_even / rsqrt_odd span two non-uniform regions)
-    acc: dict[CurveId, list[float | int]] = {
-        curve: [0.0, 0.0, 0.0, 0.0, 0, 0] for curve in CurveId
-    }
-    base_idx = 0
+    active_curves: list[str] = []
+    for region in geom.regions:
+        if region.curve not in active_curves:
+            active_curves.append(region.curve)
 
-    for region in build_lut_regions(geom):
-        curve = region.curve
+    acc: dict[str, list[float | int]] = {
+        cid: [0.0, 0.0, 0.0, 0.0, 0, 0] for cid in active_curves
+    }
+
+    for region in geom.regions:
+        curve = get_curve_spec(region.curve)
         k_eff = geom.depth_exp2 - region.depth_shift
         h_dec = DEC_ONE / Decimal(1 << k_eff)
         lsb_vals, sub_tails = _curve_residual_spec(geom, curve, k_eff)
         delta_scale = Decimal(1 << (k_eff + geom.delta_width))
         lsb_step = DEC_ONE / Decimal(1 << (k_eff + geom.delta_width + 1))
 
-        cur = acc[curve]
+        cur = acc[region.curve]
 
         for seg in range(region.entry_count):
-            entry = entries[base_idx + seg]
+            entry = entries[region.base_addr + seg]
             u_lo = region.u_start + Decimal(seg) * h_dec
 
-            # Build residual sample grid for this segment
             if delta_count <= samples_per_segment:
                 deltas = list(range(delta_count))
             else:
@@ -993,32 +756,26 @@ def evaluate_lut_errors(
 
             for d_raw in deltas:
                 for d_lsb in lsb_vals:
-                    # Fixed-point evaluation and rounding outputs
                     hw_fixed = eval_hw_poly_fixed(
                         geom, entry.c0_u, entry.c1_s, entry.c2_s, d_raw, d_lsb
                     )
 
-                    # Clamp values below 1.0 to 1.0
                     min_norm_fixed = 1 << geom.frac_width
                     if hw_fixed < min_norm_fixed:
                         hw_fixed = min_norm_fixed
 
-                    hw_pre_ulps = Decimal(hw_fixed) / Decimal(
-                        1 << geom.guard_bits
-                    )
+                    hw_pre_ulps = Decimal(hw_fixed) / Decimal(1 << geom.guard_bits)
                     hw_rne = _round_hw_output_rne(hw_fixed, geom.guard_bits)
                     hw_rtz = _round_hw_output_rtz(hw_fixed, geom.guard_bits)
                     hw_rup = _round_hw_output_rup(hw_fixed, geom.guard_bits)
 
-                    # Measure ULP error at worst-case sub-LSB tail endpoints
                     for tail in sub_tails:
-                        # Skip exact u == 0 points handled by exact_pow2 bypass
                         if (
                             u_lo == DEC_ZERO
                             and d_raw == 0
                             and d_lsb == 0
                             and tail == DEC_ZERO
-                            and curve not in (CurveId.RSQRT_ODD, CurveId.SQRT_ODD)
+                            and curve.skip_u0_exact
                         ):
                             continue
 
@@ -1031,7 +788,7 @@ def evaluate_lut_errors(
                         if u_dec > DEC_ONE:
                             continue
 
-                        ref_val = eval_curve(curve, u_dec)
+                        ref_val = curve.eval(u_dec)
                         ref_ulps = ref_val * mant_scale
 
                         pre_err = float(abs(hw_pre_ulps - ref_ulps))
@@ -1055,14 +812,12 @@ def evaluate_lut_errors(
 
                         cur[5] = int(cur[5]) + 1
 
-        base_idx += region.entry_count
-
     results: list[CurveErrorStats] = []
-    for curve in CurveId:
-        max_pre, max_rne, max_dir, worst_u, rne_exact, total_samples = acc[curve]
+    for cid in active_curves:
+        max_pre, max_rne, max_dir, worst_u, rne_exact, total_samples = acc[cid]
         results.append(
             CurveErrorStats(
-                curve=curve,
+                curve=cid,
                 max_pre_round_ulp=float(max_pre),
                 max_rne_ulp=float(max_rne),
                 max_directed_ulp=float(max_dir),
@@ -1079,17 +834,47 @@ def evaluate_lut_errors(
     return results
 
 
-def format_report(geom: LutGeometry, stats: list[CurveErrorStats]) -> str:
+def format_address_map(geom: LutGeometry) -> str:
+    """Format prefix-packed ROM address map for RTL preproc integration."""
+    header = (
+        f"  {'Curve':<12s}  {'Domain':<11s}  {'Shift':>5s}  {'Prefix':<10s}  "
+        f"{'IdxW':>4s}  {'Addr Range':<15s}  {'Entries':>7s}"
+    )
+    lines = [
+        f"Address Map ({geom.profile.name}, k={geom.depth_exp2}, "
+        f"addr={geom.addr_width}b, total={geom.total_entries}):",
+        header,
+        "  " + "-" * (len(header) - 2),
+    ]
+    for region in geom.regions:
+        dom = f"[{float(region.u_start):.1f}, {float(region.u_end):.1f})"
+        end_addr = region.base_addr + region.entry_count - 1
+        addr_rng = f"{region.base_addr}..{end_addr}"
+        lines.append(
+            f"  {region.curve:<12s}  {dom:<11s}  {region.depth_shift:>5d}  "
+            f"{region.prefix_str(geom.addr_width):<10s}  {region.idx_bits:>4d}  "
+            f"{addr_rng:<15s}  {region.entry_count:>7d}"
+        )
+    return "\n".join(lines)
+
+
+def format_report(
+    geom: LutGeometry,
+    stats: list[CurveErrorStats],
+    *,
+    show_map: bool = False,
+) -> str:
     """Format geometry and ULP error summary."""
     total_kbit = (geom.total_entries * geom.data_width) / 1024.0
     poly_name = "QUADRATIC" if geom.poly_type == PolyType.QUADRATIC else "LINEAR"
+    num_curves = len(stats)
     header = (
-        f"  {'Curve':<10s}  {'Pre-ULP':>7s}  {'RNE-ULP':>7s}  "
+        f"  {'Curve':<12s}  {'Pre-ULP':>7s}  {'RNE-ULP':>7s}  "
         f"{'Dir-ULP':>7s}  {'Exact':>7s}  {'Worst u':>8s}"
     )
     lines = [
-        f"HSF4 LUT: M={geom.mantissa_width}, poly={poly_name}, "
-        f"k={geom.depth_exp2} (6 curves prefix-packed, "
+        f"LUT [{geom.profile.name}]: M={geom.mantissa_width}, poly={poly_name}, "
+        f"k={geom.depth_exp2} ({num_curves} curve{'s' if num_curves != 1 else ''}, "
         f"{geom.total_entries} total), G={geom.guard_bits}",
         f"  Addr/Data : {geom.addr_width}b / {geom.data_width}b "
         f"(c0={geom.c0_width}b, c1={geom.c1_width}b"
@@ -1107,13 +892,75 @@ def format_report(geom: LutGeometry, stats: list[CurveErrorStats]) -> str:
     ]
     for item in stats:
         lines.append(
-            f"  {CURVE_NAMES[item.curve]:<10s}  "
+            f"  {item.curve:<12s}  "
             f"{item.max_pre_round_ulp:>7.4f}  "
             f"{item.max_rne_ulp:>7.4f}  "
             f"{item.max_directed_ulp:>7.4f}  "
             f"{item.rne_exact_rate * 100:>6.2f}%  "
             f"{item.worst_u:>8.5f}"
         )
+    if show_map:
+        lines.append("")
+        lines.append(format_address_map(geom))
+    return "\n".join(lines)
+
+
+def format_supported_list() -> str:
+    """Format a human-readable catalog of registered functions and presets."""
+    lines: list[str] = ["Supported Functions:"]
+    fn_hdr = (
+        f"  {'Function':<10s}  {'Aliases':<8s}  {'Curves':<22s}  "
+        f"{'Mode':<11s}  Description"
+    )
+    lines.append(fn_hdr)
+    lines.append("  " + "-" * (len(fn_hdr) - 2))
+    for fname, fspec in FUNC_REGISTRY.items():
+        aliases = ",".join(fspec.aliases) if fspec.aliases else "-"
+        curves_str = ",".join(fspec.curves)
+        specs = [get_curve_spec(cid) for cid in fspec.curves]
+        if any(s.split_u is not None for s in specs):
+            mode = "steep/split"
+        elif any(s.steep for s in specs):
+            mode = "steep"
+        else:
+            mode = "smooth"
+        lines.append(
+            f"  {fname:<10s}  {aliases:<8s}  {curves_str:<22s}  "
+            f"{mode:<11s}  {fspec.description}"
+        )
+
+    lines.extend(["", "Registered Curves:"])
+    cv_hdr = (
+        f"  {'Curve':<12s}  {'Formula':<22s}  {'Deriv':<8s}  "
+        f"{'Steep':<5s}  {'Split':<5s}  {'ContU':<5s}"
+    )
+    lines.append(cv_hdr)
+    lines.append("  " + "-" * (len(cv_hdr) - 2))
+    for cid, cspec in CURVE_REGISTRY.items():
+        deriv_kind = "analytic" if cspec.deriv_fn is not None else "numeric"
+        split_s = f"{float(cspec.split_u):.1f}" if cspec.split_u is not None else "-"
+        lines.append(
+            f"  {cid:<12s}  {cspec.formula:<22s}  {deriv_kind:<8s}  "
+            f"{'yes' if cspec.steep else 'no':<5s}  {split_s:<5s}  "
+            f"{'yes' if cspec.continuous_u else 'no':<5s}"
+        )
+
+    lines.extend(["", "Built-in Presets:"])
+    pr_hdr = (
+        f"  {'Preset':<8s}  {'Functions':<22s}  {'Tiers(k)':<9s}  "
+        f"{'M23 Entries':>11s}  {'Package':<24s}  Description"
+    )
+    lines.append(pr_hdr)
+    lines.append("  " + "-" * (len(pr_hdr) - 2))
+    for pname, prof in PRESET_REGISTRY.items():
+        tier_ks = "/".join(str(t.depth_exp2) for t in prof.tiers)
+        m23_geom = compute_lut_geometry(MAX_MANTISSA_WIDTH, profile=prof)
+        lines.append(
+            f"  {pname:<8s}  {','.join(prof.funcs):<22s}  {tier_ks:<9s}  "
+            f"{m23_geom.total_entries:>11d}  {prof.pkg_name:<24s}  "
+            f"{prof.description}"
+        )
+
     return "\n".join(lines)
 
 
@@ -1135,7 +982,8 @@ def export_hex(
         worst_rne = max(s.max_rne_ulp for s in stats)
         lines.extend(
             [
-                f"// HSF4 External LUT ROM image (M={geom.mantissa_width}, "
+                f"// {geom.profile.name.upper()} External LUT ROM image "
+                f"(M={geom.mantissa_width}, "
                 f"EXT_LUT_DEPTH_EXP2={geom.depth_exp2}, "
                 f"EXT_LUT_POLY_TYPE={poly_enum}, "
                 f"EXT_LUT_GUARD_BITS={geom.guard_bits})",
@@ -1145,6 +993,13 @@ def export_hex(
                 f"MAX_RNE_ULP={worst_rne:.4f}",
             ]
         )
+        for region in geom.regions:
+            lines.append(
+                f"//   {region.prefix_str(geom.addr_width):<10s} "
+                f"{region.curve:<12s} [{float(region.u_start):.1f}, {float(region.u_end):.1f}) "
+                f"shift={region.depth_shift} entries={region.entry_count} "
+                f"addr={region.base_addr}..{region.base_addr + region.entry_count - 1}"
+            )
     for entry in entries:
         lines.append(f"{entry.packed:0{hex_digits}x}")
     return "\n".join(lines) + "\n"
@@ -1154,9 +1009,10 @@ def export_ext_sv_rom(
     geom: LutGeometry,
     entries: list[QuantizedEntry],
     stats: list[CurveErrorStats],
-    module_name: str = "hsf4_ext_lut_rom",
+    module_name: str | None = None,
 ) -> str:
     """Export a standalone synchronous 1-cycle external LUT ROM SV module."""
+    eff_module = module_name or geom.profile.default_ext_module
     hex_digits = (geom.data_width + 3) // 4
     worst_rne = max(s.max_rne_ulp for s in stats)
     poly_enum = (
@@ -1165,21 +1021,21 @@ def export_ext_sv_rom(
         else "LUT_POLY_LINEAR"
     )
     lines = [
-        f"//+FHDR--------------------------------------------------------------------",
+        "//+FHDR--------------------------------------------------------------------",
         LICENSE,
-        f"//-------------------------------------------------------------------------",
-        f"// AUTO-GENERATED by gen_lut.py (M={geom.mantissa_width}, "
-        f"k={geom.depth_exp2}, {poly_enum}, G={geom.guard_bits}, "
-        f"max_rne_ulp={worst_rne:.4f})",
-        f"//-FHDR--------------------------------------------------------------------",
-        f"",
-        f"module {module_name} (",
-        f"    input  logic                  clk,",
-        f"    input  logic                  ce,",
+        "//-------------------------------------------------------------------------",
+        f"// AUTO-GENERATED by gen_lut.py (profile={geom.profile.name}, "
+        f"M={geom.mantissa_width}, k={geom.depth_exp2}, {poly_enum}, "
+        f"G={geom.guard_bits}, max_rne_ulp={worst_rne:.4f})",
+        "//-FHDR--------------------------------------------------------------------",
+        "",
+        f"module {eff_module} (",
+        "    input  logic                  clk,",
+        "    input  logic                  ce,",
         f"    input  logic [{geom.addr_width - 1}:0]".ljust(34) + "addr,",
         f"    output logic [{geom.data_width - 1}:0]".ljust(34) + "rdata",
-        f");",
-        f"",
+        ");",
+        "",
         f"localparam logic [{geom.data_width - 1}:0] ROM_DATA "
         f"[{geom.total_entries}] = '{{",
     ]
@@ -1198,26 +1054,34 @@ def export_ext_sv_rom(
             "    end",
             "end : rom_read",
             "",
-            f"endmodule : {module_name}",
+            f"endmodule : {eff_module}",
             "",
         ]
     )
     return "\n".join(lines)
 
 
-def export_builtin_sv_pkg() -> tuple[
-    str, list[tuple[TierSpec, LutGeometry, list[CurveErrorStats]]]
-]:
-    """Generate the built-in 3-tier SystemVerilog package hsf4_lut_tables_pkg.sv."""
+def export_builtin_sv_pkg(
+    profile: LutProfile | None = None,
+    *,
+    pkg_name: str | None = None,
+    rtl_top: str | None = None,
+) -> tuple[str, list[tuple[TierSpec, LutGeometry, list[CurveErrorStats]]]]:
+    """Generate a built-in 3-tier SystemVerilog LUT table package."""
+    active_profile = profile if profile is not None else get_preset_profile(DEFAULT_PRESET)
+    eff_pkg = pkg_name or active_profile.pkg_name
+    eff_top = rtl_top or active_profile.rtl_top
+
     tier_summaries: list[tuple[TierSpec, LutGeometry, list[CurveErrorStats]]] = []
     body_lines: list[str] = []
 
-    for tier in BUILTIN_TIERS:
+    for tier in active_profile.tiers:
         geom = compute_lut_geometry(
             mantissa_width=tier.max_mantissa,
             depth_exp2=tier.depth_exp2,
             poly_type=tier.poly_type,
             guard_bits=tier.guard_bits,
+            profile=active_profile,
         )
         entries = generate_lut_table(geom)
         stats = evaluate_lut_errors(geom, entries, samples_per_segment=512)
@@ -1252,11 +1116,11 @@ def export_builtin_sv_pkg() -> tuple[
         "//+FHDR--------------------------------------------------------------------",
         LICENSE,
         "//-------------------------------------------------------------------------",
-        "// FILE NAME: hsf4_lut_tables_pkg.sv",
+        f"// FILE NAME: {eff_pkg}.sv",
         "// AUTHOR:    Onodera Tsusaki (generated by proj/scripts/gen_lut.py)",
         "// EMAIL:     apertureelectronic@outlook.com",
         "//-------------------------------------------------------------------------",
-        "// PURPOSE: Built-in 3-tier Remez minimax LUT tables for hsf4_fpsfu_pipe.",
+        f"// PURPOSE: Built-in 3-tier Remez minimax LUT tables for {eff_top}.",
         "//          Do not edit manually; regenerate via proj/scripts/gen_lut.py.",
         "//-FHDR--------------------------------------------------------------------",
         "",
@@ -1266,25 +1130,37 @@ def export_builtin_sv_pkg() -> tuple[
         "`default_nettype wire",
         "`endif",
         "",
-        "package hsf4_lut_tables_pkg;",
+        f"package {eff_pkg};",
         "    // Only one tier is selected per elaboration; ignore unused tiers.",
         "    /* verilator lint_off UNUSEDPARAM */",
         "",
     ]
     footer = [
         "    /* verilator lint_on UNUSEDPARAM */",
-        "endpackage : hsf4_lut_tables_pkg",
+        f"endpackage : {eff_pkg}",
         "",
     ]
     return "\n".join(header + body_lines + footer), tier_summaries
 
 
-def run_verify_tiers(samples_per_segment: int) -> int:
+def _warn_curve_bounds(profile: LutProfile) -> None:
+    """Emit warnings to stderr if any curve violates HSF4 datapath bounds."""
+    for cid in profile.curves:
+        issues = validate_curve_hardware_bounds(get_curve_spec(cid))
+        for msg in issues:
+            print(f"WARNING: {msg}", file=sys.stderr)
+
+
+def run_verify_tiers(
+    samples_per_segment: int,
+    profile: LutProfile,
+) -> int:
     """Verify all 3 built-in tiers across every M in [1, 23]."""
-    print("Verifying built-in 3-tier LUT tables across M = 1..23:")
+    _warn_curve_bounds(profile)
+    print(f"Verifying built-in 3-tier LUT tables for [{profile.name}] across M = 1..23:")
     header = (
-        f"{'M':>2s}  {'Tier':<5s}  {'k':>2s}  {'Poly':<9s}  {'DataW':>5s}  "
-        f"{'Pre-ULP':>7s}  {'RNE-ULP':>7s}  {'Dir-ULP':>7s}  Status"
+        f"{'M':>2s}  {'Tier':<5s}  {'k':>2s}  {'Entries':>7s}  {'Poly':<9s}  "
+        f"{'DataW':>5s}  {'Pre-ULP':>7s}  {'RNE-ULP':>7s}  {'Dir-ULP':>7s}  Status"
     )
     print(header)
     print("-" * len(header))
@@ -1293,13 +1169,14 @@ def run_verify_tiers(samples_per_segment: int) -> int:
     all_passed = True
 
     for mant in range(MIN_MANTISSA_WIDTH, MAX_MANTISSA_WIDTH + 1):
-        tier = select_builtin_tier(mant)
+        tier = select_builtin_tier(mant, profile=profile)
         if tier.tier_id not in tier_cache:
             top_geom = compute_lut_geometry(
                 mantissa_width=tier.max_mantissa,
                 depth_exp2=tier.depth_exp2,
                 poly_type=tier.poly_type,
                 guard_bits=tier.guard_bits,
+                profile=profile,
             )
             tier_cache[tier.tier_id] = (top_geom, generate_lut_table(top_geom))
 
@@ -1323,42 +1200,52 @@ def run_verify_tiers(samples_per_segment: int) -> int:
 
         print(
             f"{mant:>2d}  {tier.name:<5s}  {cur_geom.depth_exp2:>2d}  "
-            f"{cur_geom.poly_type.name:<9s}  {cur_geom.data_width:>5d}  "
-            f"{worst_pre:>7.4f}  {worst_rne:>7.4f}  "
+            f"{cur_geom.total_entries:>7d}  {cur_geom.poly_type.name:<9s}  "
+            f"{cur_geom.data_width:>5d}  {worst_pre:>7.4f}  {worst_rne:>7.4f}  "
             f"{worst_dir:>7.4f}  {'PASS' if passed else 'FAIL'}"
         )
 
     return 0 if all_passed else 1
 
 
-def run_recommend(mantissa_width: int, samples_per_segment: int) -> int:
+def run_recommend(
+    mantissa_width: int,
+    samples_per_segment: int,
+    profile: LutProfile,
+) -> int:
     """Scan candidate (poly_type, k, G) options and print a comparison table."""
+    _warn_curve_bounds(profile)
+    base_tier = select_builtin_tier(mantissa_width, profile=profile)
+    base_k = base_tier.depth_exp2
+
     candidates: list[tuple[PolyType, int, int]] = []
     if mantissa_width <= 7:
         candidates = [
-            (PolyType.LINEAR, 3, 4),
-            (PolyType.LINEAR, 4, 4),
-            (PolyType.LINEAR, 5, 4),
-            (PolyType.LINEAR, 5, 5),
+            (PolyType.LINEAR, max(base_k - 1, 1), 4),
+            (PolyType.LINEAR, base_k, 4),
+            (PolyType.LINEAR, base_k + 1, 4),
+            (PolyType.LINEAR, base_k + 1, 5),
         ]
     elif mantissa_width <= 11:
         candidates = [
-            (PolyType.LINEAR, 5, 4),
-            (PolyType.LINEAR, 6, 4),
-            (PolyType.LINEAR, 7, 5),
-            (PolyType.QUADRATIC, 4, 4),
-            (PolyType.QUADRATIC, 5, 4),
+            (PolyType.LINEAR, max(base_k - 1, 1), 4),
+            (PolyType.LINEAR, base_k, 4),
+            (PolyType.LINEAR, base_k + 1, 5),
+            (PolyType.QUADRATIC, max(base_k - 2, 2), 4),
+            (PolyType.QUADRATIC, max(base_k - 1, 2), 4),
         ]
     else:
         candidates = [
-            (PolyType.QUADRATIC, 6, 4),
-            (PolyType.QUADRATIC, 7, 4),
-            (PolyType.QUADRATIC, 8, 4),
-            (PolyType.QUADRATIC, 8, 5),
-            (PolyType.QUADRATIC, 9, 5),
+            (PolyType.QUADRATIC, max(base_k - 1, 2), 4),
+            (PolyType.QUADRATIC, base_k, 4),
+            (PolyType.QUADRATIC, base_k + 1, 4),
+            (PolyType.QUADRATIC, base_k + 1, 5),
+            (PolyType.QUADRATIC, base_k + 2, 5),
         ]
 
-    print(f"LUT trade-off sweep for MANTISSA_WIDTH={mantissa_width}:")
+    print(
+        f"LUT trade-off sweep for [{profile.name}], MANTISSA_WIDTH={mantissa_width}:"
+    )
     header = (
         f"{'Poly':<9s}  {'k':>2s}  {'G':>2s}  {'Entries':>7s}  {'DataW':>5s}  "
         f"{'Kbit':>6s}  {'Pre-ULP':>7s}  {'RNE-ULP':>7s}  {'Exact':>7s}"
@@ -1372,6 +1259,7 @@ def run_recommend(mantissa_width: int, samples_per_segment: int) -> int:
             depth_exp2=depth_exp2,
             poly_type=poly_type,
             guard_bits=guard_bits,
+            profile=profile,
         )
         entries = generate_lut_table(geom)
         stats = evaluate_lut_errors(
@@ -1409,8 +1297,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser for gen_lut.py."""
     parser = argparse.ArgumentParser(
         description=(
-            "Generate and verify Remez minimax LUT tables for hsf4_fpsfu_pipe."
+            "Generate and verify Remez minimax LUT tables for HSF4-family IPs."
         )
+    )
+    parser.add_argument(
+        "--list-funcs",
+        action="store_true",
+        help="List all supported functions, curves, and built-in presets and exit.",
+    )
+    parser.add_argument(
+        "--extra-funcs",
+        type=Path,
+        action="append",
+        default=[],
+        help="Optional Python file(s) registering additional custom curves/functions.",
+    )
+    sel_group = parser.add_mutually_exclusive_group()
+    sel_group.add_argument(
+        "--preset",
+        type=str,
+        default=None,
+        help=f"Named LUT preset (default: {DEFAULT_PRESET}; use --list-funcs to list).",
+    )
+    sel_group.add_argument(
+        "--funcs",
+        type=str,
+        default=None,
+        help="Comma-separated custom function list (e.g. 'exp', 'rcp,rsqrt', 'sqrt').",
+    )
+    parser.add_argument(
+        "--layout",
+        choices=("packed", "uniform"),
+        default="packed",
+        help="Region packing policy for --funcs (default: packed).",
+    )
+    parser.add_argument(
+        "--show-map",
+        action="store_true",
+        help="Print the prefix-packed ROM address map table.",
     )
     parser.add_argument(
         "-m",
@@ -1424,7 +1348,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--depth-exp2",
         type=int,
         default=0,
-        help="EXT_LUT_DEPTH_EXP2 (0 = auto by tier, else 4 * 2^k total entries).",
+        help="Base LUT depth exponent k (0 = auto by tier).",
     )
     parser.add_argument(
         "-p",
@@ -1463,6 +1387,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Write built-in 3-tier SystemVerilog package to the given path.",
     )
     parser.add_argument(
+        "--pkg-name",
+        type=str,
+        default=None,
+        help="Override SystemVerilog package name for --gen-pkg.",
+    )
+    parser.add_argument(
+        "--rtl-top",
+        type=str,
+        default=None,
+        help="Override target RTL top name in --gen-pkg header comments.",
+    )
+    parser.add_argument(
         "--format",
         choices=("hex", "mem", "sv"),
         default="hex",
@@ -1471,8 +1407,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--module-name",
         type=str,
-        default="hsf4_ext_lut_rom",
-        help="Module name when --format=sv (default: hsf4_ext_lut_rom).",
+        default=None,
+        help="Module name when --format=sv (default: profile-specific).",
     )
     parser.add_argument(
         "-o",
@@ -1484,41 +1420,76 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_cli_profile(args: argparse.Namespace) -> LutProfile:
+    """Resolve active LutProfile from --preset / --funcs CLI arguments."""
+    if args.funcs is not None:
+        raw_funcs = [tok.strip() for tok in args.funcs.split(",") if tok.strip()]
+        return build_custom_profile(
+            raw_funcs,
+            layout=args.layout,
+            pkg_name=args.pkg_name,
+            rtl_top=args.rtl_top,
+            default_ext_module=args.module_name,
+        )
+    preset_name = args.preset if args.preset is not None else DEFAULT_PRESET
+    return get_preset_profile(preset_name)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    for extra_path in args.extra_funcs:
+        load_extra_funcs_module(extra_path)
+
+    if args.list_funcs:
+        print(format_supported_list())
+        return 0
+
+    try:
+        profile = _resolve_cli_profile(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     if args.verify_tiers:
-        return run_verify_tiers(samples_per_segment=args.samples)
+        return run_verify_tiers(samples_per_segment=args.samples, profile=profile)
 
     if args.recommend:
         return run_recommend(
             mantissa_width=args.mantissa,
             samples_per_segment=args.samples,
+            profile=profile,
         )
 
     if args.gen_pkg is not None:
-        pkg_text, summaries = export_builtin_sv_pkg()
+        _warn_curve_bounds(profile)
+        pkg_text, summaries = export_builtin_sv_pkg(
+            profile=profile,
+            pkg_name=args.pkg_name,
+            rtl_top=args.rtl_top,
+        )
         args.gen_pkg.parent.mkdir(parents=True, exist_ok=True)
         args.gen_pkg.write_text(pkg_text, encoding="utf-8")
         print(f"Wrote built-in LUT package to {args.gen_pkg}")
         for tier, geom, stats in summaries:
             print(f"\n[{tier.name}]")
-            print(format_report(geom, stats))
+            print(format_report(geom, stats, show_map=args.show_map))
         return 0
 
+    _warn_curve_bounds(profile)
     geom = compute_lut_geometry(
         mantissa_width=args.mantissa,
         depth_exp2=args.depth_exp2,
         poly_type=args.poly_type,
         guard_bits=args.guard_bits,
+        profile=profile,
     )
     entries = generate_lut_table(geom)
     stats = evaluate_lut_errors(
         geom, entries, samples_per_segment=args.samples
     )
-    print(format_report(geom, stats))
+    print(format_report(geom, stats, show_map=args.show_map))
 
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -26,8 +26,11 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 from cocotb.triggers import FallingEdge, ReadOnly, RisingEdge
 
+from floating_point import SfuOp
 from hs_test.cocotb_utils import read_uint
 from sfu_transactions import SfuInput, SfuOutput
 
@@ -40,10 +43,20 @@ class SfuAgent:
         duv,
         context: str = "",
         ext_lut_rom: list[int] | None = None,
+        opcode_encoder: Callable[[SfuOp], int] | None = None,
     ):
         self.duv = duv
         self.context = context
         self.ext_lut_rom = ext_lut_rom
+
+        self._has_opcode = hasattr(duv, "opcode_in")
+        self._has_div_zero = hasattr(duv, "div_zero_out")
+        if self._has_opcode:
+            self._opcode_encoder: Callable[[SfuOp], int] | None = (
+                opcode_encoder if opcode_encoder is not None else int
+            )
+        else:
+            self._opcode_encoder = None
 
         self.cycle = 0
         self.held_input: tuple[int, int] | None = None
@@ -54,7 +67,8 @@ class SfuAgent:
         self.duv.op_valid.value = int(item is not None)
         if item is not None:
             self.duv.op_in.value = item.op
-            self.duv.opcode_in.value = item.opcode
+            if self._has_opcode and self._opcode_encoder is not None:
+                self.duv.opcode_in.value = self._opcode_encoder(item.opcode)
 
     def _sample_output(self) -> SfuOutput | None:
         if not read_uint(self.duv.result_valid):
@@ -64,7 +78,9 @@ class SfuAgent:
             exception=read_uint(self.duv.exception_out),
             is_nan=read_uint(self.duv.nan_out),
             is_inf=read_uint(self.duv.inf_out),
-            is_div_zero=read_uint(self.duv.div_zero_out),
+            is_div_zero=(
+                read_uint(self.duv.div_zero_out) if self._has_div_zero else 0
+            ),
         )
 
     def _sample_ext_rom(self) -> None:
@@ -90,7 +106,8 @@ class SfuAgent:
 
         self.duv.aresetn.value = 0
         self.duv.op_in.value = 0
-        self.duv.opcode_in.value = 0
+        if self._has_opcode:
+            self.duv.opcode_in.value = 0
         self.duv.ext_lut_data.value = 0
         self._drive_input(None)
         self.duv.result_ready.value = 0

@@ -25,10 +25,11 @@
 from __future__ import annotations
 
 import random
+from typing import Callable
 
 import cocotb
 
-from floating_point import FloatingPointRoundingMode as Rounding
+from floating_point import FloatingPointRoundingMode as Rounding, SfuOp
 from sfu_agent import SfuAgent
 from sfu_scoreboard import SfuScoreboard
 from sfu_transactions import SfuInput
@@ -49,6 +50,7 @@ class SfuTestbench:
         max_stall_cycles: int = 1024,
         min_drain_cycles: int = 64,
         ext_lut_rom: list[int] | None = None,
+        opcode_encoder: Callable[[SfuOp], int] | None = None,
         context: str = "",
     ):
         assert max_stall_cycles > 0, (
@@ -67,7 +69,12 @@ class SfuTestbench:
         self.source_rng = source_rng
         self.sink_rng = sink_rng
 
-        self.agent = SfuAgent(duv, self.context, ext_lut_rom=ext_lut_rom)
+        self.agent = SfuAgent(
+            duv,
+            self.context,
+            ext_lut_rom=ext_lut_rom,
+            opcode_encoder=opcode_encoder,
+        )
         self.scoreboard = SfuScoreboard(
             exponent_width, mantissa_width, rounding_mode, predictor, self.context
         )
