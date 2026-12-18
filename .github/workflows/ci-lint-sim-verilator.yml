@@ -90,9 +90,16 @@ jobs:
         path: junit-lint.xml
 
   sim:
-    name: Cocotb Simulation (Verilator)
+    name: Cocotb Simulation (${{ matrix.variant }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+        - fpsfu_pipe
+        - fprcp_pipe
+        - fpexp_pipe
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
@@ -129,8 +136,9 @@ jobs:
       uses: actions/cache@v4
       with:
         path: ~/.cache/ccache
-        key: ccache-${{ runner.os }}-${{ hashFiles('proj/**/*.sv', 'proj/**/*.svh', 'proj/**/*.core', 'fusesoc.conf') }}
+        key: ccache-${{ runner.os }}-${{ matrix.variant }}-${{ hashFiles('proj/**/*.sv', 'proj/**/*.svh', 'proj/**/*.core', 'fusesoc.conf') }}
         restore-keys: |
+          ccache-${{ runner.os }}-${{ matrix.variant }}-
           ccache-${{ runner.os }}-
 
     - name: Run Cocotb simulation suite
@@ -139,17 +147,18 @@ jobs:
       run: |
         PROFILE="${{ inputs.profile || 'default' }}"
         uv run pytest -m sim \
+          -k "${{ matrix.variant }}" \
           --tool=verilator \
           --profile="$PROFILE" \
-          --junitxml=junit-sim.xml
+          --junitxml="junit-sim-${{ matrix.variant }}.xml"
 
     - name: Upload build logs on failure
       if: failure()
       uses: actions/upload-artifact@v4
       with:
-        name: sim-failure-logs
+        name: sim-failure-logs-${{ matrix.variant }}
         path: |
-          junit-sim.xml
+          junit-sim-${{ matrix.variant }}.xml
           build/pytest/**/results.xml
           build/pytest/**/*.log
         retention-days: 7

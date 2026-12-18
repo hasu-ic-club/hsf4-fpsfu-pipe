@@ -19,22 +19,22 @@ Post-synthesis estimates from Synplify (`W-2024.09`) targeting Xilinx Kintex Ult
 
 | Configuration | `EN_DAZ_FTZ_MODE` | Latency | Constraint | II | LUTs | FFs | DSP48 | BRAM36 | Max RNE ULP | Est. fMax |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| FP32 RNE (IEEE 754) | `0` | 5 cycles | 350 MHz | 1 | 794 (739) | 234 | 3 | 1 | 0.8983 | 293.7 MHz |
-| FP32 RNE (DAZ/FTZ) | `1` | 5 cycles | 350 MHz | 1 | 603 (558) | 253 | 3 | 1 | 0.8983 | 265.9 MHz |
+| FP32 RNE (IEEE 754) | `0` | 5 cycles | 350 MHz | 1 | 812 (770) | 235 | 3 | 1 | 0.8983 | 305.4 MHz |
+| FP32 RNE (DAZ/FTZ) | `1` | 5 cycles | 350 MHz | 1 | 595 (551) | 278 | 3 | 1 | 0.8983 | 306.7 MHz |
 
 ### BF16 (`E=8, M=7`)
 
 | Configuration | `EN_DAZ_FTZ_MODE` | Latency | Constraint | II | LUTs | FFs | DSP48 | BRAM36 | Max RNE ULP | Est. fMax |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| BF16 RNE (IEEE 754) | `0` | 5 cycles | 420 MHz | 1 | 414 (374) | 172 | 1 | 0 | 0.6876 | 340.3 MHz |
-| BF16 RNE (DAZ/FTZ) | `1` | 5 cycles | 450 MHz | 1 | 411 (388) | 199 | 1 | 0 | 0.6876 | 359.2 MHz |
+| BF16 RNE (IEEE 754) | `0` | 5 cycles | 420 MHz | 1 | 446 (433) | 184 | 1 | 0 | 0.6876 | 492.8 MHz |
+| BF16 RNE (DAZ/FTZ) | `1` | 5 cycles | 450 MHz | 1 | 379 (359) | 216 | 1 | 0 | 0.6876 | 502.3 MHz |
 
 ### FP8 E4M3 (`E=4, M=3`)
 
 | Configuration | `EN_DAZ_FTZ_MODE` | Latency | Constraint | II | LUTs | FFs | DSP48 | BRAM36 | Max RNE ULP | Est. fMax |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| FP8 E4M3 RNE (IEEE 754) | `0` | 5 cycles | 500 MHz | 1 | 239 (214) | 113 | 1 | 0 | 0.6078 | 390.2 MHz |
-| FP8 E4M3 RNE (DAZ/FTZ) | `1` | 5 cycles | 500 MHz | 1 | 167 (152) | 108 | 1 | 0 | 0.6078 | 443.2 MHz |
+| FP8 E4M3 RNE (IEEE 754) | `0` | 5 cycles | 500 MHz | 1 | 237 (216) | 115 | 1 | 0 | 0.6078 | 519.8 MHz |
+| FP8 E4M3 RNE (DAZ/FTZ) | `1` | 5 cycles | 500 MHz | 1 | 210 (188) | 109 | 1 | 0 | 0.6078 | 574.6 MHz |
 
 ## ASIC
 
@@ -50,19 +50,19 @@ Post-synthesis estimates from Synopsys Design Compiler (`O-2018.06-SP1`, `compil
 
 | Configuration | `EN_DAZ_FTZ_MODE` | Latency | Constraint | II | Cell Area (μm²) | Gate Equiv. (kGE) | FFs | Est. Power (mW) | Max RNE ULP | Est. fMax |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| FP32 RNE (IEEE 754) | `0` | 5 cycles | 2.00 GHz | 1 | 3689.0 | 17.79 | 338 | 6.52 | 0.8983 | 1.90 GHz |
-| FP32 RNE (DAZ/FTZ) | `1` | 5 cycles | 2.00 GHz | 1 | 3660.5 | 17.65 | 334 | 6.67 | 0.8983 | 1.94 GHz |
+| FP32 RNE (IEEE 754) | `0` | 5 cycles | 2.00 GHz | 1 | 3709.7 | 17.89 | 338 | 6.46 | 0.8983 | 1.91 GHz |
+| FP32 RNE (DAZ/FTZ) | `1` | 5 cycles | 2.00 GHz | 1 | 3565.8 | 17.20 | 334 | 6.40 | 0.8983 | 1.93 GHz |
 
 ### BF16 (`E=8, M=7`)
 
 | Configuration | `EN_DAZ_FTZ_MODE` | Latency | Constraint | II | Cell Area (μm²) | Gate Equiv. (kGE) | FFs | Est. Power (mW) | Max RNE ULP | Est. fMax |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| BF16 RNE (IEEE 754) | `0` | 5 cycles | 2.63 GHz | 1 | 844.0 | 4.07 | 178 | 2.19 | 0.6876 | 2.57 GHz |
-| BF16 RNE (DAZ/FTZ) | `1` | 5 cycles | 2.78 GHz | 1 | 877.6 | 4.23 | 174 | 2.33 | 0.6876 | 2.56 GHz |
+| BF16 RNE (IEEE 754) | `0` | 5 cycles | 2.63 GHz | 1 | 833.0 | 4.02 | 178 | 2.12 | 0.6876 | 2.58 GHz |
+| BF16 RNE (DAZ/FTZ) | `1` | 5 cycles | 2.78 GHz | 1 | 815.5 | 3.93 | 174 | 2.24 | 0.6876 | 2.51 GHz |
 
 ### FP8 E4M3 (`E=4, M=3`)
 
 | Configuration | `EN_DAZ_FTZ_MODE` | Latency | Constraint | II | Cell Area (μm²) | Gate Equiv. (kGE) | FFs | Est. Power (mW) | Max RNE ULP | Est. fMax |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| FP8 E4M3 RNE (IEEE 754) | `0` | 5 cycles | 3.33 GHz | 1 | 467.0 | 2.25 | 125 | 1.73 | 0.6078 | 2.71 GHz |
-| FP8 E4M3 RNE (DAZ/FTZ) | `1` | 5 cycles | 3.57 GHz | 1 | 470.3 | 2.27 | 119 | 1.81 | 0.6078 | 3.03 GHz |
+| FP8 E4M3 RNE (IEEE 754) | `0` | 5 cycles | 3.33 GHz | 1 | 491.1 | 2.37 | 125 | 1.81 | 0.6078 | 2.71 GHz |
+| FP8 E4M3 RNE (DAZ/FTZ) | `1` | 5 cycles | 3.57 GHz | 1 | 496.6 | 2.39 | 119 | 1.87 | 0.6078 | 3.13 GHz |
