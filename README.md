@@ -34,6 +34,17 @@ See the [CHANGES](CHANGES.md) file for the full update log.
 - IEEE 754 special-value and exception flags (`exception_out`, `nan_out`, `inf_out`, `div_zero_out`)
 - Multi-simulator Cocotb verification (Verilator, Cadence Xcelium, Synopsys VCS) and multi-tool static lint (Slang, Verilator, Verible)
 
+## Variants
+
+HSF4 has variants to support different functions (set) for different usage.
+
+All variants share the same polynomial evaluation, accumulation/normalization, and rounding/packing backend. The only different is in range reduction (or called `preproc` unit) and the built-in LUT ROM tables. Top-level and opcode/exception ports may different, too.
+
+| Variant | FuseSoC Core | Top Module | Supported Functions | `opcode_in` | Latency | Built-in LUT Entries (T0/T1/T2) |
+| --- | --- | --- | --- | :---: | :---: | :---: |
+| **HSF4** | `hasunosora:arith:fpsfu_pipe` | `hsf4_fpsfu_pipe` | `exp2`, `sqrt`, `rcp`, `rsqrt` | 2-bit | 5 | 64 / 256 / 512 |
+| **HSF4R** | `hasunosora:arith:fprcp_pipe` | `hsf4r_fprcp_pipe` | `rcp` (`0`), `rsqrt` (`1`) | 1-bit | 5 | 40 / 160 / 320 |
+
 ## Performance
 
 Summary of 5-stage evaluations (`FP_ROUND_MODE = 0` RNE, `EN_LAST_CTRL_PIPE = 0`, `EN_EXT_LUT_ROM = 0`). See [EVALUATION_RESULT.md](EVALUATION_RESULT.md) for the full breakdown across `FP32`, `BF16`, and `FP8 E4M3` (`EN_DAZ_FTZ_MODE = 0/1`).
@@ -95,24 +106,30 @@ uv run fusesoc --config=fusesoc.conf library update
 ```
 
 ### LUT Generation Script
-[`proj/scripts/gen_lut.py`](proj/scripts/gen_lut.py) generates Remez minimax LUT tables, evaluates bit-accurate ULP errors, exports external ROM images (`.hex`, `.mem`, or standalone `.sv` modules), and regenerates the built-in package [`proj/pkg/hsf4_lut_tables_pkg.sv`](proj/pkg/hsf4_lut_tables_pkg.sv):
+[`proj/scripts/gen_lut.py`](proj/scripts/gen_lut.py) (with curve/function/preset definitions in [`proj/scripts/lut_funcs.py`](proj/scripts/lut_funcs.py)) generates Remez minimax LUT tables, evaluates bit-accurate ULP errors, exports external ROM images (`.hex`, `.mem`, or standalone `.sv` modules), and regenerates built-in 3-tier SystemVerilog packages:
 
 ```bash
-# Evaluate FP32 built-in LUT geometry and per-curve ULP error
-uv run python proj/scripts/gen_lut.py -m 23
+# List supported functions, curves, and built-in presets
+uv run python proj/scripts/gen_lut.py --list-funcs
+
+# Evaluate FP32 built-in LUT geometry and per-curve ULP error (default preset: hsf4)
+uv run python proj/scripts/gen_lut.py -m 23 --show-map
+uv run python proj/scripts/gen_lut.py --preset hsf4r -m 23 --show-map
 
 # Verify all 3 built-in tiers across M = 1..23
 uv run python proj/scripts/gen_lut.py --verify-tiers
+uv run python proj/scripts/gen_lut.py --preset hsf4r --verify-tiers
 
-# Compare candidate (poly_type, k, G) options for a target mantissa width
-uv run python proj/scripts/gen_lut.py -m 23 --recommend
+# Compose a custom function subset and compare candidate (poly_type, k, G) options
+uv run python proj/scripts/gen_lut.py --funcs rcp,rsqrt -m 23 --recommend
 
 # Export a custom external ROM image (e.g. FP32 with k=8, G=5)
 uv run python proj/scripts/gen_lut.py -m 23 -k 8 -p quadratic -g 5 --format hex -o fp32_k8_g5.hex
 uv run python proj/scripts/gen_lut.py -m 23 -k 8 -p quadratic -g 5 --format sv -o fp32_ext_rom.sv
 
-# Regenerate the built-in 3-tier SystemVerilog package
-uv run python proj/scripts/gen_lut.py --gen-pkg proj/pkg/hsf4_lut_tables_pkg.sv
+# Regenerate built-in 3-tier SystemVerilog packages
+uv run python proj/scripts/gen_lut.py --preset hsf4  --gen-pkg proj/pkg/hsf4_lut_tables_pkg.sv
+uv run python proj/scripts/gen_lut.py --preset hsf4r --gen-pkg proj/pkg/hsf4r_lut_tables_pkg.sv
 ```
 
 ### Running Lint and Simulation with Pytest
@@ -130,7 +147,9 @@ uv run pytest -m lint --lint-tools=slang,verilator
 # Run Cocotb simulations only (default simulator: Verilator)
 uv run pytest -m sim
 
-# Filter by format, rounding mode, or special case name
+# Filter by variant, format, rounding mode, or special case name
+uv run pytest -m sim -k "fpsfu_pipe"
+uv run pytest -m sim -k "fprcp_pipe"
 uv run pytest -m sim -k "fp32_rne"
 uv run pytest -m sim -k "fp8"
 uv run pytest -m sim -k "rtn"
@@ -174,7 +193,7 @@ uv run pytest -m sim -k "fp32_rne" --tool=vcs --wave-format=vpd
 | `--wave-format` | `auto` | Explicit waveform format (`vcd`, `fst`, `ida`, `shm`, `fsdb`, `vpd`); implies `--waves` |
 | `--lint-tools` | `slang,verilator,verible` | Comma-separated linters enabled for `test/test_ip.py` |
 | `--sim-config` | `test/sim_config.yaml` | Path to global simulation config YAML |
-| `--cases` | `proj/tb/cases.yaml` | Comma-separated path(s) to custom `cases.yaml` manifest(s) |
+| `--cases` | *(auto-discovered)* | Comma-separated path(s) to custom `cases.yaml` manifest(s) (defaults to all `proj/**/cases.yaml`) |
 
 ### Standalone Execution via FuseSoC
 
@@ -220,14 +239,14 @@ For `synth_dc`, [`proj/scripts/dc/synth.tcl`](proj/scripts/dc/synth.tcl) also re
 
 ## Testing
 
-The regression manifest [`proj/tb/cases.yaml`](proj/tb/cases.yaml) covers 46 configurations:
-- 8 formats × 4 rounding modes (32 cases): FP32 (`8:23`), FP16 (`5:10`), BF16 (`8:7`), FP8 E4M3 (`4:3`), FP8 E5M2 (`5:2`), FP4 E2M1 (`2:1`), `E=1` edge (`1:3`), and `M=1` edge (`3:1`)
-- Mid-tier built-in LUT truncation (1 case): `e8m15_rne` (`8:15`, TIER2 downward truncation)
-- Last-stage control pipe (1 case): `fp32_rne_last_ctrl_pipe` (`EN_LAST_CTRL_PIPE=1`)
-- DAZ/FTZ mode (8 cases): FP32 (`8:23`) across all 4 rounding modes, plus BF16 (`8:7`), FP8 E4M3 (`4:3`), FP4 E2M1 (`2:1`), and `e1m3` (`1:3`) in RNE
-- External synchronous LUT ROM (4 cases): `fp32_rne_ext_lut_auto`, `fp32_rne_ext_lut_k8_g5`, `fp32_rne_ext_lut_ctrl_pipe`, and `fp16_rne_ext_lut_quad_k4`
+The regression manifests cover both variants (92 configurations total: 46 for [`fpsfu_pipe`](proj/tb/cases.yaml) and 46 for [`fprcp_pipe`](proj/tb/hsf4r/cases.yaml)):
+- 8 formats × 4 rounding modes (32 cases per variant): FP32 (`8:23`), FP16 (`5:10`), BF16 (`8:7`), FP8 E4M3 (`4:3`), FP8 E5M2 (`5:2`), FP4 E2M1 (`2:1`), `E=1` edge (`1:3`), and `M=1` edge (`3:1`)
+- Mid-tier built-in LUT truncation (1 case per variant): `e8m15_rne` (`8:15`, TIER2 downward truncation)
+- Last-stage control pipe (1 case per variant): `fp32_rne_last_ctrl_pipe` (`EN_LAST_CTRL_PIPE=1`)
+- DAZ/FTZ mode (8 cases per variant): FP32 (`8:23`) across all 4 rounding modes, plus BF16 (`8:7`), FP8 E4M3 (`4:3`), FP4 E2M1 (`2:1`), and `e1m3` (`1:3`) in RNE
+- External synchronous LUT ROM (4 cases per variant): auto, high-depth `G=5`, control-pipe, and FP16 quadratic `k=4`
 
-Each configuration runs the same 5 Cocotb tests in [`proj/tb/cocotb_hsf4_fpsfu_pipe.py`](proj/tb/cocotb_hsf4_fpsfu_pipe.py) against the 60-digit `Decimal` reference model [`proj/tb/floating_point.py`](proj/tb/floating_point.py):
+Each configuration runs the same 5 Cocotb tests in [`proj/tb/sfu_cocotb_suite.py`](proj/tb/sfu_cocotb_suite.py) against the high-precision `Decimal` reference model [`proj/tb/floating_point.py`](proj/tb/floating_point.py):
 
 | Test Function | Description |
 | --- | --- |

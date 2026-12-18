@@ -1,0 +1,156 @@
+CAPI=2:
+
+# Copyright 2025-2026 Hasunosora IC Design Club
+# Solderpad Hardware License, Version 2.1, see LICENSE.SHL-2.1 for details.
+# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+
+name: hasunosora:arith:fprcp_pipe:0.1
+description: Pipelined Parameterized Precision Floating Point Reciprocal / Reciprocal Square-Root Unit (HSF4R)
+
+filesets:
+  pkg:
+    depend:
+    - ">=hasunosora:arith:hsf4_common:0.1"
+    files:
+    - pkg/hsf4r_typedef_pkg.sv
+    - pkg/hsf4r_lut_tables_pkg.sv
+    file_type: systemVerilogSource
+  rtl:
+    depend:
+    - ">=hasunosora:arith:hsf4_common:0.1"
+    files:
+    - rtl/preproc/hsf4r_preproc.sv
+    - rtl/lut/hsf4r_lut_rom.sv
+    - rtl/hsf4r_fprcp_pipe.sv
+    file_type: systemVerilogSource
+  cocotb_wrapper:
+    files:
+    - tb/hsf4r/hsf4r_fprcp_pipe_tb_wrap.sv
+    file_type: systemVerilogSource
+  eval_constraint:
+    files:
+    - constraints/fpga_eval/eval_timing_constraint.sdc
+    file_type: sdc
+  dc_scripts:
+    files:
+    - scripts/dc/synth.tcl:
+        file_type: user
+        copyto: synth.tcl
+  asic_eval_constraint_tcbn16:
+    files:
+    - constraints/asic_eval/tcbn16/eval_timing_constraint_16nm.sdc:
+        file_type: user
+        copyto: eval_timing_constraint_16nm.sdc
+
+parameters:
+  EXPONENT_WIDTH: { datatype: int, paramtype: vlogparam, default: 8 }
+  MANTISSA_WIDTH: { datatype: int, paramtype: vlogparam, default: 23 }
+  FP_ROUND_MODE: { datatype: int, paramtype: vlogparam, default: 0 }
+  EN_LAST_CTRL_PIPE: { datatype: int, paramtype: vlogparam, default: 0 }
+  EN_DAZ_FTZ_MODE: { datatype: int, paramtype: vlogparam, default: 0 }
+  EN_EXT_LUT_ROM: { datatype: int, paramtype: vlogparam, default: 0 }
+  EXT_LUT_DEPTH_EXP2: { datatype: int, paramtype: vlogparam, default: 0 }
+  EXT_LUT_POLY_TYPE: { datatype: int, paramtype: vlogparam, default: 0 }
+  EXT_LUT_GUARD_BITS: { datatype: int, paramtype: vlogparam, default: 4 }
+
+targets:
+  default: &default
+    filesets:
+    - pkg
+    - rtl
+
+  lint:
+    <<: *default
+    description: Static RTL lint via Verilator
+    flow: lint
+    flow_options:
+      tool: verilator
+      verilator_options:
+      - -Wall
+      - -Wno-PINCONNECTEMPTY
+    toplevel: hsf4r_fprcp_pipe
+
+  sim:
+    <<: *default
+    description: Multi-simulator Cocotb verification
+    filesets_append:
+    - cocotb_wrapper
+    flow: sim
+    flow_options:
+      tool: verilator
+      cocotb_module: cocotb_hsf4r_fprcp_pipe
+      verilator_options:
+      - --timing
+      - -Wall
+      - -Wno-PINCONNECTEMPTY
+      xrun_options:
+      - -timescale
+      - 1ns/1ps
+      vlogan_options:
+      - -timescale=1ns/1ps
+      vcs_options:
+      - -timescale=1ns/1ps
+    parameters:
+    - EXPONENT_WIDTH
+    - MANTISSA_WIDTH
+    - FP_ROUND_MODE
+    - EN_LAST_CTRL_PIPE
+    - EN_DAZ_FTZ_MODE
+    - EN_EXT_LUT_ROM
+    - EXT_LUT_DEPTH_EXP2
+    - EXT_LUT_POLY_TYPE
+    - EXT_LUT_GUARD_BITS
+    toplevel: hsf4r_fprcp_pipe_tb_wrap
+
+  synth:
+    <<: *default
+    default_tool: synplify
+    filesets_append:
+    - eval_constraint
+    parameters:
+    - EXPONENT_WIDTH
+    - MANTISSA_WIDTH
+    - FP_ROUND_MODE
+    - EN_LAST_CTRL_PIPE
+    - EN_DAZ_FTZ_MODE
+    - EN_EXT_LUT_ROM
+    - EXT_LUT_DEPTH_EXP2
+    - EXT_LUT_POLY_TYPE
+    - EXT_LUT_GUARD_BITS
+    toplevel: hsf4r_fprcp_pipe
+    tools:
+      synplify:
+        executable: synplify_premier_dp
+        result_file: rev_1/hsf4r_fprcp_pipe.edf
+        options:
+          technology: KINTEX-ULTRASCALEPLUS-FPGAS
+          part: XCKU5P
+          package: FFVA676
+          speed_grade: -1-e
+          frequency: 350.0
+          disable_io_insertion: true
+          use_vivado: true
+
+  synth_dc:
+    <<: *default
+    description: ASIC synthesis evaluation via Synopsys Design Compiler
+    default_tool: design_compiler
+    filesets_append:
+    - dc_scripts
+    - asic_eval_constraint_tcbn16
+    parameters:
+    - EXPONENT_WIDTH
+    - MANTISSA_WIDTH
+    - FP_ROUND_MODE
+    - EN_LAST_CTRL_PIPE
+    - EN_DAZ_FTZ_MODE
+    - EN_EXT_LUT_ROM
+    - EXT_LUT_DEPTH_EXP2
+    - EXT_LUT_POLY_TYPE
+    - EXT_LUT_GUARD_BITS
+    toplevel: hsf4r_fprcp_pipe
+    tools:
+      design_compiler:
+        script_dir: "."
+        dc_script: "synth.tcl"
+        report_dir: "reports"
