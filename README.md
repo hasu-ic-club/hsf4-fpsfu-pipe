@@ -40,42 +40,11 @@ HSF4 has variants to support different functions (set) for different usage.
 
 All variants share the same polynomial evaluation, accumulation/normalization, and rounding/packing backend. The only different is in range reduction (or called `preproc` unit) and the built-in LUT ROM tables. Top-level and opcode/exception ports may different, too.
 
-| Variant | FuseSoC Core | Top Module | Supported Functions | `opcode_in` | Latency | Built-in LUT Entries (T0/T1/T2) |
-| --- | --- | --- | --- | :---: | :---: | :---: |
-| **HSF4** | `hasunosora:arith:fpsfu_pipe` | `hsf4_fpsfu_pipe` | `exp2`, `sqrt`, `rcp`, `rsqrt` | 2-bit | 5 | 64 / 256 / 512 |
-| **HSF4R** | `hasunosora:arith:fprcp_pipe` | `hsf4r_fprcp_pipe` | `rcp` (`0`), `rsqrt` (`1`) | 1-bit | 5 | 40 / 160 / 320 |
-
-## Performance
-
-Summary of 5-stage evaluations (`FP_ROUND_MODE = 0` RNE, `EN_LAST_CTRL_PIPE = 0`, `EN_EXT_LUT_ROM = 0`). See [EVALUATION_RESULT.md](EVALUATION_RESULT.md) for the full breakdown across `FP32`, `BF16`, and `FP8 E4M3` (`EN_DAZ_FTZ_MODE = 0/1`).
-
-### FPGA
-Post-synthesis estimates from Synplify (`W-2024.09`) targeting Xilinx Kintex UltraScale+ `XCKU5P-FFVA676-1-E` (`disable_io_insertion = true`, [`eval_timing_constraint.sdc`](proj/constraints/fpga_eval/eval_timing_constraint.sdc)):
-
-| Configuration | `EN_DAZ_FTZ_MODE` | Latency | Constraint | II | LUTs | FFs | DSP48 | BRAM36 | Max RNE ULP | Est. fMax |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| FP32 RNE (IEEE 754) | `0` | 5 cycles | 350 MHz | 1 | 794 (739) | 234 | 3 | 1 | 0.8983 | 293.7 MHz |
-| FP32 RNE (DAZ/FTZ) | `1` | 5 cycles | 350 MHz | 1 | 603 (558) | 253 | 3 | 1 | 0.8983 | 265.9 MHz |
-| BF16 RNE (IEEE 754) | `0` | 5 cycles | 420 MHz | 1 | 414 (374) | 172 | 1 | 0 | 0.6876 | 340.3 MHz |
-| BF16 RNE (DAZ/FTZ) | `1` | 5 cycles | 450 MHz | 1 | 411 (388) | 199 | 1 | 0 | 0.6876 | 359.2 MHz |
-| FP8 E4M3 RNE (IEEE 754) | `0` | 5 cycles | 500 MHz | 1 | 239 (214) | 113 | 1 | 0 | 0.6078 | 390.2 MHz |
-| FP8 E4M3 RNE (DAZ/FTZ) | `1` | 5 cycles | 500 MHz | 1 | 167 (152) | 108 | 1 | 0 | 0.6078 | 443.2 MHz |
-
-- Values in `LUTs` are shown as `unpacked (packed Total LUTs)` as reported by Synplify. `Max RNE ULP` is evaluated by [`proj/scripts/gen_lut.py`](proj/scripts/gen_lut.py) (`samples = 512` per segment).
-
-### ASIC
-Post-synthesis estimates from Synopsys Design Compiler (`O-2018.06-SP1`, `compile_ultra`, `DC_RETIME_MODE = off`, `DC_GATE_CLOCK = 0`) targeting the TSMC 16FFC standard cell library (`tcbn16ffcllbwp16p90`, `TT`, `0.8 V`, `85 °C`, CCS, `ZeroWireload`, `50 ps` setup uncertainty, `15%` I/O delay, [`eval_timing_constraint_16nm.sdc`](proj/constraints/asic_eval/tcbn16/eval_timing_constraint_16nm.sdc)):
-
-| Configuration | `EN_DAZ_FTZ_MODE` | Latency | Constraint | II | Cell Area (μm²) | Gate Equiv. (kGE) | FFs | Est. Power (mW) | Max RNE ULP | Est. fMax |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| FP32 RNE (IEEE 754) | `0` | 5 cycles | 2.00 GHz | 1 | 3689.0 | 17.79 | 338 | 6.52 | 0.8983 | 1.90 GHz |
-| FP32 RNE (DAZ/FTZ) | `1` | 5 cycles | 2.00 GHz | 1 | 3660.5 | 17.65 | 334 | 6.67 | 0.8983 | 1.94 GHz |
-| BF16 RNE (IEEE 754) | `0` | 5 cycles | 2.63 GHz | 1 | 844.0 | 4.07 | 178 | 2.19 | 0.6876 | 2.57 GHz |
-| BF16 RNE (DAZ/FTZ) | `1` | 5 cycles | 2.78 GHz | 1 | 877.6 | 4.23 | 174 | 2.33 | 0.6876 | 2.56 GHz |
-| FP8 E4M3 RNE (IEEE 754) | `0` | 5 cycles | 3.33 GHz | 1 | 467.0 | 2.25 | 125 | 1.73 | 0.6078 | 2.71 GHz |
-| FP8 E4M3 RNE (DAZ/FTZ) | `1` | 5 cycles | 3.57 GHz | 1 | 470.3 | 2.27 | 119 | 1.81 | 0.6078 | 3.03 GHz |
-
-- Gate equivalents (`kGE`) are normalized to `ND2D1BWP16P90` (`0.20736 μm²`). The built-in LUT ROM is synthesized into standard cells and included in total area. `Est. Power` is evaluated at each row's constrained clock frequency with default switching activity, and `Est. fMax` includes `50 ps` setup clock uncertainty.
+| Variant | FuseSoC Core | Top Module | Supported Functions | `opcode_in` | Latency | Built-in LUT Entries (T0/T1/T2) | Performance |
+| --- | --- | --- | --- | :---: | :---: | :---: | :---: |
+| **HSF4** | `hasunosora:arith:fpsfu_pipe` | `hsf4_fpsfu_pipe` | `exp2`, `sqrt`, `rcp`, `rsqrt` | 2-bit | 5 | 64 / 256 / 512 | [Report](EVALUATION_RESULT.md) |
+| **HSF4R** | `hasunosora:arith:fprcp_pipe` | `hsf4r_fprcp_pipe` | `rcp` (`0`), `rsqrt` (`1`) | 1-bit | 5 | 40 / 160 / 320 | [Report](EVALUATION_RESULT_HSF4R.md) |
+| **HSF4E** | `hasunosora:arith:fpexp_pipe` | `hsf4e_fpexp_pipe` | `exp` (natural exponent) | - | 6 | 8 / 32 / 64 | [Report](EVALUATION_RESULT_HSF4E.md) |
 
 ## Getting Started
 
@@ -115,10 +84,12 @@ uv run python proj/scripts/gen_lut.py --list-funcs
 # Evaluate FP32 built-in LUT geometry and per-curve ULP error (default preset: hsf4)
 uv run python proj/scripts/gen_lut.py -m 23 --show-map
 uv run python proj/scripts/gen_lut.py --preset hsf4r -m 23 --show-map
+uv run python proj/scripts/gen_lut.py --preset hsf4e -m 23 --show-map
 
 # Verify all 3 built-in tiers across M = 1..23
 uv run python proj/scripts/gen_lut.py --verify-tiers
 uv run python proj/scripts/gen_lut.py --preset hsf4r --verify-tiers
+uv run python proj/scripts/gen_lut.py --preset hsf4e --verify-tiers
 
 # Compose a custom function subset and compare candidate (poly_type, k, G) options
 uv run python proj/scripts/gen_lut.py --funcs rcp,rsqrt -m 23 --recommend
@@ -130,6 +101,7 @@ uv run python proj/scripts/gen_lut.py -m 23 -k 8 -p quadratic -g 5 --format sv -
 # Regenerate built-in 3-tier SystemVerilog packages
 uv run python proj/scripts/gen_lut.py --preset hsf4  --gen-pkg proj/pkg/hsf4_lut_tables_pkg.sv
 uv run python proj/scripts/gen_lut.py --preset hsf4r --gen-pkg proj/pkg/hsf4r_lut_tables_pkg.sv
+uv run python proj/scripts/gen_lut.py --preset hsf4e --gen-pkg proj/pkg/hsf4e_lut_tables_pkg.sv
 ```
 
 ### Running Lint and Simulation with Pytest
@@ -150,6 +122,7 @@ uv run pytest -m sim
 # Filter by variant, format, rounding mode, or special case name
 uv run pytest -m sim -k "fpsfu_pipe"
 uv run pytest -m sim -k "fprcp_pipe"
+uv run pytest -m sim -k "fpexp_pipe"
 uv run pytest -m sim -k "fp32_rne"
 uv run pytest -m sim -k "fp8"
 uv run pytest -m sim -k "rtn"
@@ -239,9 +212,9 @@ For `synth_dc`, [`proj/scripts/dc/synth.tcl`](proj/scripts/dc/synth.tcl) also re
 
 ## Testing
 
-The regression manifests cover both variants (92 configurations total: 46 for [`fpsfu_pipe`](proj/tb/cases.yaml) and 46 for [`fprcp_pipe`](proj/tb/hsf4r/cases.yaml)):
+The regression manifests cover all three variants (139 configurations total: 46 for [`fpsfu_pipe`](proj/tb/cases.yaml), 46 for [`fprcp_pipe`](proj/tb/hsf4r/cases.yaml), and 47 for [`fpexp_pipe`](proj/tb/hsf4e/cases.yaml)):
 - 8 formats × 4 rounding modes (32 cases per variant): FP32 (`8:23`), FP16 (`5:10`), BF16 (`8:7`), FP8 E4M3 (`4:3`), FP8 E5M2 (`5:2`), FP4 E2M1 (`2:1`), `E=1` edge (`1:3`), and `M=1` edge (`3:1`)
-- Mid-tier built-in LUT truncation (1 case per variant): `e8m15_rne` (`8:15`, TIER2 downward truncation)
+- Mid-tier built-in LUT truncation: `e8m15_rne` (`8:15`, TIER2 downward truncation), plus `e5m23_rne` (`5:23`) for `fpexp_pipe`
 - Last-stage control pipe (1 case per variant): `fp32_rne_last_ctrl_pipe` (`EN_LAST_CTRL_PIPE=1`)
 - DAZ/FTZ mode (8 cases per variant): FP32 (`8:23`) across all 4 rounding modes, plus BF16 (`8:7`), FP8 E4M3 (`4:3`), FP4 E2M1 (`2:1`), and `e1m3` (`1:3`) in RNE
 - External synchronous LUT ROM (4 cases per variant): auto, high-depth `G=5`, control-pipe, and FP16 quadratic `k=4`

@@ -194,8 +194,8 @@ if {$dc_retime_mode eq "full"} {
     set_app_var compile_retime_exception_registers true
     set_app_var compile_ultra_ungroup_dw true
 
-    # Keep valid shift-register chain and final skid buffer fixed; retime datapath freely
-    set ctrl_fixed_regs [filter_collection $all_regs "full_name =~ *in_valid_sfr_inst* || full_name =~ *postproc_out_pipe_inst*"]
+    # Keep valid shift-register chain and output skid buffer fixed; retime datapath freely
+    set ctrl_fixed_regs [filter_collection $all_regs "full_name =~ *in_valid_sfr_inst* || full_name =~ *out_pipe_inst*"]
     if {[sizeof_collection $ctrl_fixed_regs] > 0} {
         set_dont_retime $ctrl_fixed_regs true
     }
@@ -227,48 +227,29 @@ report_timing -path full -delay max -nworst 1 -max_paths 20 -significant_digits 
 report_timing -path full -delay max -group REG2REG -nworst 1 -max_paths 15 -significant_digits 4 -nets -input_pins                 > ${REPORT_DIR}/timing_reg2reg.rpt
 report_timing -path full -delay min -nworst 1 -max_paths 10 -significant_digits 4                                                   > ${REPORT_DIR}/timing_min.rpt
 
-# Per-pipeline-stage timing breakdown (5-stage fixed pipeline)
+# Per-register-bank timing breakdown (auto-discovered for any pipeline depth/variant)
 redirect ${REPORT_DIR}/timing_stages.rpt {
-    puts "INFO: DC_RETIME_MODE=$dc_retime_mode, pipeline=preproc->lut->pmul->pacc->postproc"
+    puts "INFO: TOP_MODULE=$TOP_MODULE, DC_RETIME_MODE=$dc_retime_mode"
 
-    set s1_out_d  [get_pins -quiet -hier *preproc_lut_pipe_inst*/D]
-    set s1_out_cp [get_pins -quiet -hier *preproc_lut_pipe_inst*/CP]
-    set rom_d     [get_pins -quiet -hier *lut_rom_inst*/D]
-    set rom_cp    [get_pins -quiet -hier *lut_rom_inst*/CP]
-    set s2_out_d  [get_pins -quiet -hier *lut_pmul_pipe_inst*/D]
-    set s2_out_cp [get_pins -quiet -hier *lut_pmul_pipe_inst*/CP]
-    set s3_out_d  [get_pins -quiet -hier *pmul_pacc_pipe_inst*/D]
-    set s3_out_cp [get_pins -quiet -hier *pmul_pacc_pipe_inst*/CP]
-    set s4_out_d  [get_pins -quiet -hier *pacc_postproc_pipe_inst*/D]
-    set s4_out_cp [get_pins -quiet -hier *pacc_postproc_pipe_inst*/CP]
-    set s5_out_d  [get_pins -quiet -hier *postproc_out_pipe_inst*/D]
-    set s5_out_cp [get_pins -quiet -hier *postproc_out_pipe_inst*/CP]
-
-    puts "=== Stage 1: Input -> preproc_lut_pipe_inst (PREPROC) ==="
-    report_timing -delay max -to $s1_out_d -max_paths 3 -significant_digits 4
-    if {[sizeof_collection $rom_d] > 0} {
-        puts "=== Stage 1 (ROM): Input -> lut_rom_inst (PREPROC -> LUT ROM) ==="
-        report_timing -delay max -to $rom_d -max_paths 3 -significant_digits 4
+    array set bank_d_pins {}
+    foreach_in_collection pin [all_registers -data_pins] {
+        set pname [get_attribute $pin full_name]
+        if {[regexp {^(.+_(?:pipe|rom)_inst)(?:[_/]|$)} $pname -> bank]} {
+            if {[info exists bank_d_pins($bank)]} {
+                set bank_d_pins($bank) [add_to_collection $bank_d_pins($bank) $pin]
+            } else {
+                set bank_d_pins($bank) $pin
+            }
+        }
     }
 
-    puts "=== Stage 2: preproc_lut_pipe_inst -> lut_pmul_pipe_inst (LUT / SQUARER) ==="
-    report_timing -delay max -from $s1_out_cp -to $s2_out_d -max_paths 3 -significant_digits 4
-    if {[sizeof_collection $rom_cp] > 0} {
-        puts "=== Stage 2 (ROM): lut_rom_inst -> lut_pmul_pipe_inst (LUT ROM -> UNPACK) ==="
-        report_timing -delay max -from $rom_cp -to $s2_out_d -max_paths 3 -significant_digits 4
+    foreach bank [lsort [array names bank_d_pins]] {
+        puts "=== To ${bank} ==="
+        report_timing -delay max -to $bank_d_pins($bank) -max_paths 3 -significant_digits 4
     }
 
-    puts "=== Stage 3: lut_pmul_pipe_inst -> pmul_pacc_pipe_inst (PMUL) ==="
-    report_timing -delay max -from $s2_out_cp -to $s3_out_d -max_paths 3 -significant_digits 4
-
-    puts "=== Stage 4: pmul_pacc_pipe_inst -> pacc_postproc_pipe_inst (PACC) ==="
-    report_timing -delay max -from $s3_out_cp -to $s4_out_d -max_paths 3 -significant_digits 4
-
-    puts "=== Stage 5: pacc_postproc_pipe_inst -> postproc_out_pipe_inst (POSTPROC) ==="
-    report_timing -delay max -from $s4_out_cp -to $s5_out_d -max_paths 3 -significant_digits 4
-
-    puts "=== Output: postproc_out_pipe_inst -> Outputs ==="
-    report_timing -delay max -from $s5_out_cp -max_paths 3 -significant_digits 4
+    puts "=== To Outputs ==="
+    report_timing -delay max -to [all_outputs] -max_paths 3 -significant_digits 4
 }
 
 report_area                                     > ${REPORT_DIR}/area.rpt

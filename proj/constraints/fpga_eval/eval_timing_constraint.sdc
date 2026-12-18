@@ -26,4 +26,8 @@
 create_clock -name clk -period 2.857 [get_ports {clk}]
 
 # Assume the input delay to analyze timing on input stage
-set_input_delay -clock clk -max 0.350 [get_ports {op_in* opcode_in* op_valid}]
+set_input_delay -clock clk -max 0.350 [get_ports {op_in* op_valid}]
+set opcode_ports [get_ports -quiet {opcode_in*}]
+if {[sizeof_collection $opcode_ports] > 0} {
+    set_input_delay -clock clk -max 0.350 $opcode_ports
+}
