@@ -11,13 +11,14 @@
 // AUTHOR:    Onodera Tsusaki
 // EMAIL:     apertureelectronic@outlook.com
 //-------------------------------------------------------------------------
-// RELEASE VERSION: 0.2
-// VERSION DESCRIPTION: Decouple resolved LUT parameters
+// RELEASE VERSION: 0.3
+// VERSION DESCRIPTION: Bias p1/p2 to offset-binary to remove sign-extension fanout
 //-------------------------------------------------------------------------
 // RELEASES:
 // VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 // 0.1        O. Tsusaki    2026/12/17    First Edition
 // 0.2        O. Tsusaki    2026/12/19    Accept resolved LUT geometry params
+// 0.3        O. Tsusaki    2026/12/19    Bias p1/p2 to offset-binary in sum
 //-------------------------------------------------------------------------
 // PURPOSE: Polynomial accumulation and normalization unit of HSF4 pipelined FPSFU.
 //-------------------------------------------------------------------------
@@ -81,11 +82,11 @@ import hsf4_typedef_pkg::*;
     `LP_MODULE int SFT_AMT_W                 = $clog2(SFT_DATA_W + 1)
 )
 (
-    input  logic        [POLY_C0_ADJ_W - 1:0]  poly_c0_adj_in,
-    input  logic signed [POLY_TERM_P1_W - 1:0] poly_term_p1_in,
-    input  logic signed [POLY_TERM_P2_W - 1:0] poly_term_p2_in,
-    input  logic signed [OUT_EXP_W - 1:0]      exp_in,
-    input  pmul_flags_s                        flags_in,
+    input  logic        [POLY_C0_ADJ_W - 1:0]   poly_c0_adj_in,
+    input  logic signed [POLY_TERM_P1_W - 1:0]  poly_term_p1_in,
+    input  logic signed [POLY_TERM_P2_W - 1:0]  poly_term_p2_in,
+    input  logic signed [OUT_EXP_W - 1:0]       exp_in,
+    input  pmul_flags_s                         flags_in,
 
     output logic        [SFT_DATA_W - 1:0]      sft_data_out,
     output logic        [SFT_AMT_W - 1:0]       rsft_amount_out,
@@ -108,6 +109,8 @@ typedef logic        [SFT_AMT_W - 1:0]   sft_amt_t;
 
 // Exponent bias and range bounds
 localparam exp_sum_t BIAS_S            = (exp_sum_t'(1) << (EXPONENT_WIDTH - 1)) - exp_sum_t'(1);
+localparam acc_s_t   P1_BIAS_S         = acc_s_t'(1) << (POLY_TERM_P1_W - 1);
+localparam acc_s_t   P2_BIAS_S         = acc_s_t'(1) << (POLY_TERM_P2_W - 1);
 localparam exp_sum_t MAX_EXP_S         = (exp_sum_t'(1) << EXPONENT_WIDTH) - exp_sum_t'(1);
 localparam exp_sum_t MAX_RSFT_S        = exp_sum_t'(SFT_DATA_W);
 
@@ -133,19 +136,40 @@ exp_sum_t            raw_rsft_s;
 logic                finite_ovfl;
 logic                finite_udfl;
 
-// Polynomial sum
+// Polynomial summary
+// Note: Using offset-binary p1/p2 to eliminate wide sign-extension fanout
 `GENERATE_START
 if (LUT_POLY_TYPE == LUT_POLY_QUADRATIC) begin : g_acc_quadratic
-    assign y_acc_s      = signed'({1'b0, poly_c0_adj_in}) + acc_s_t'(poly_term_p1_in) + acc_s_t'(poly_term_p2_in);
+    typedef logic [POLY_TERM_P1_W - 1:0] p1_u_t;
+    typedef logic [POLY_TERM_P2_W - 1:0] p2_u_t;
+
+    p1_u_t  p1_off;
+    p2_u_t  p2_off;
+    acc_s_t c0_biased_s;
+
+    assign p1_off                = p1_u_t'(poly_term_p1_in) ^ (p1_u_t'(1) << (POLY_TERM_P1_W - 1));
+    assign p2_off                = p2_u_t'(poly_term_p2_in) ^ (p2_u_t'(1) << (POLY_TERM_P2_W - 1));
+    assign c0_biased_s           = signed'({1'b0, poly_c0_adj_in}) - (P1_BIAS_S + P2_BIAS_S);
+
+    assign y_acc_s               = c0_biased_s +
+        signed'({{(ACC_WIDTH - POLY_TERM_P1_W){1'b0}}, p1_off}) +
+        signed'({{(ACC_WIDTH - POLY_TERM_P2_W){1'b0}}, p2_off});
 end : g_acc_quadratic
 else begin : g_acc_linear
     // For linter
     logic _unused_quad;
 
-    assign y_acc_s      = signed'({1'b0, poly_c0_adj_in}) + acc_s_t'(poly_term_p1_in);
+    typedef logic [POLY_TERM_P1_W - 1:0] p1_u_t;
+
+    p1_u_t  p1_off;
+    acc_s_t c0_biased_s;
+
+    assign p1_off                = p1_u_t'(poly_term_p1_in) ^ (p1_u_t'(1) << (POLY_TERM_P1_W - 1));
+    assign c0_biased_s           = signed'({1'b0, poly_c0_adj_in}) - P1_BIAS_S;
+    assign y_acc_s               = c0_biased_s + signed'({{(ACC_WIDTH - POLY_TERM_P1_W){1'b0}}, p1_off});
 
     // For linter
-    assign _unused_quad = &{1'b0, poly_term_p2_in};
+    assign _unused_quad          = &{1'b0, poly_term_p2_in};
 end : g_acc_linear
 `GENERATE_END
 
@@ -193,7 +217,7 @@ assign finite_ovfl           = !flags_in.result_pass && (flags_in.fast_ovfl || (
 // Exponent, shift amount, and FTZ underflow
 `GENERATE_START
 if (EN_FTZ_MODE == BOOL_FALSE) begin : g_prec_post_calc
-    assign finite_udfl  = 1'b0;
+    assign finite_udfl           = 1'b0;
 
     always_comb begin : prec_out_calc
         if (flags_in.result_pass || finite_ovfl) begin
@@ -228,7 +252,7 @@ else begin : g_ftz_post_calc
     // For linter
     logic _unused_rsft;
 
-    assign finite_udfl  = !flags_in.result_pass &&
+    assign finite_udfl           = !flags_in.result_pass &&
         !finite_ovfl &&
         (flags_in.fast_udfl || (exp_biased <= exp_sum_t'(0)));
 
@@ -246,7 +270,7 @@ else begin : g_ftz_post_calc
     end : ftz_out_calc
 
     // For linter
-    assign _unused_rsft = &{1'b0, raw_rsft_s};
+    assign _unused_rsft          = &{1'b0, raw_rsft_s};
 end : g_ftz_post_calc
 `GENERATE_END
 
