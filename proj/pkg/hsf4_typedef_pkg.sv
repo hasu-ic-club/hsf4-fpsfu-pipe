@@ -11,15 +11,17 @@
 // AUTHOR:    Onodera Tsusaki
 // EMAIL:     apertureelectronic@outlook.com
 //-------------------------------------------------------------------------
-// RELEASE VERSION: 0.1
-// VERSION DESCRIPTION: First Edition
+// RELEASE VERSION: 0.2
+// VERSION DESCRIPTION: Decouple pure LUT geometry functions
 //-------------------------------------------------------------------------
 // RELEASES:
 // VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 // 0.1        O. Tsusaki    2026/12/17    First Edition
+// 0.2        O. Tsusaki    2026/12/19    Split pure LUT geometry helpers
+//                                        from tier resolvers
 //-------------------------------------------------------------------------
 // PURPOSE: Type definitions, constants, and LUT geometry helper functions
-//          for pipelined floating-point special function unit (FPSFU)
+//          for HSF4 pipelined floating-point special function units.
 //
 //-FHDR--------------------------------------------------------------------
 
@@ -31,7 +33,7 @@
 `default_nettype wire
 `endif
 
-// Type definitions and LUT geometry helpers for HSF4 FPSFU
+// Type definitions and LUT geometry helpers for HSF4-family FPSFU cores
 package hsf4_typedef_pkg;
     import hs_ifr_misc_typedefs_pkg::*;
 
@@ -61,7 +63,7 @@ package hsf4_typedef_pkg;
         SFU_OP_RSQRT = 2'b11
     } sfu_op_e;
 
-    // Normalized LUT curve selector (prefix-packed into 4 * 2 ^ k entries)
+    // Normalized LUT curve selector (prefix-packed ROM regions)
     typedef enum logic [2:0]
     {
         SFU_CURVE_RCP        = 3'd0, // 2'b00 (2 ^ k):                       g(u) = 2 / (1 + u)
@@ -72,7 +74,7 @@ package hsf4_typedef_pkg;
         SFU_CURVE_SQRT_ODD   = 3'd5  // 3'b111 (2 ^ (k - 1)):                g(u) = sqrt(2 * (1 + u))
     } sfu_curve_e;
 
-    // Polynomial approximation mode for external LUT configuration
+    // Polynomial approximation mode for LUT configuration
     typedef enum
     {
         LUT_POLY_AUTO      = 0,
@@ -149,7 +151,7 @@ package hsf4_typedef_pkg;
     } exception_flags_s;
 
     // -------------------------------------------------------------------------
-    // LUT geometry helper functions (mirrored in gen_lut.py)
+    // Variant LUT & polynomial geometry helpers (mirrored in gen_lut.py)
     // -------------------------------------------------------------------------
 
     // Select built-in tier ID (0: M <= 7, 1: M <= 11, 2: M <= 23)
@@ -177,26 +179,6 @@ package hsf4_typedef_pkg;
             return 23;
         end
     endfunction : hsf4_builtin_tier_max_m
-
-    // Resolve effective LUT index width k (total prefix-packed entries = 4 * 2 ^ k)
-    function automatic int hsf4_resolve_lut_depth_exp2(
-        input int    mantissa_width,
-        input bool_e en_ext_lut_rom,
-        input int    ext_lut_depth_exp2
-    );
-        if ((en_ext_lut_rom == BOOL_TRUE) && (ext_lut_depth_exp2 > 0)) begin
-            return ext_lut_depth_exp2;
-        end
-        else if (mantissa_width <= 7) begin
-            return 4;
-        end
-        else if (mantissa_width <= 11) begin
-            return 6;
-        end
-        else begin
-            return 7;
-        end
-    endfunction : hsf4_resolve_lut_depth_exp2
 
     // Resolve effective polynomial degree (LUT_POLY_LINEAR or LUT_POLY_QUADRATIC)
     function automatic lut_poly_type_e hsf4_resolve_lut_poly_type(
@@ -229,17 +211,174 @@ package hsf4_typedef_pkg;
     endfunction : hsf4_resolve_lut_guard_bits
 
     // Effective internal fractional width W_F = M + G
+    function automatic int hsf4_calc_lut_frac_width(
+        input int mantissa_width,
+        input int lut_guard_bits
+    );
+        return mantissa_width + lut_guard_bits;
+    endfunction : hsf4_calc_lut_frac_width
+
+    // Residual delta width (capped at 18 bits when G == 4)
+    function automatic int hsf4_calc_lut_delta_width(
+        input int mantissa_width,
+        input int lut_depth_exp2,
+        input int lut_guard_bits
+    );
+        int wf;
+        int rem;
+        wf  = mantissa_width + lut_guard_bits;
+        rem = wf - lut_depth_exp2;
+        if ((lut_guard_bits == HSF4_DEFAULT_GUARD_BITS) && (rem > 18)) begin
+            return 18;
+        end
+        else begin
+            return ((rem - 1) > 2) ? (rem - 1) : 2;
+        end
+    endfunction : hsf4_calc_lut_delta_width
+
+    // Truncated squarer input width (0 when LINEAR)
+    function automatic int hsf4_calc_lut_sq_in_width(
+        input int             mantissa_width,
+        input int             lut_depth_exp2,
+        input lut_poly_type_e lut_poly_type,
+        input int             lut_guard_bits
+    );
+        int wf;
+        int delta_w;
+        int req_w;
+        if (lut_poly_type != LUT_POLY_QUADRATIC) begin
+            return 0;
+        end
+        wf      = hsf4_calc_lut_frac_width(mantissa_width, lut_guard_bits);
+        delta_w = hsf4_calc_lut_delta_width(mantissa_width, lut_depth_exp2, lut_guard_bits);
+        req_w   = ((wf - 2 * lut_depth_exp2 + 1) > 4) ? (wf - 2 * lut_depth_exp2 + 1) : 4;
+        return (delta_w < req_w) ? delta_w : req_w;
+    endfunction : hsf4_calc_lut_sq_in_width
+
+    // Truncated squarer output width (0 when LINEAR)
+    function automatic int hsf4_calc_lut_sq_out_width(
+        input int             mantissa_width,
+        input int             lut_depth_exp2,
+        input lut_poly_type_e lut_poly_type,
+        input int             lut_guard_bits
+    );
+        int wf;
+        if (lut_poly_type != LUT_POLY_QUADRATIC) begin
+            return 0;
+        end
+        wf = hsf4_calc_lut_frac_width(mantissa_width, lut_guard_bits);
+        return ((wf - 2 * lut_depth_exp2) > 4) ? (wf - 2 * lut_depth_exp2) : 4;
+    endfunction : hsf4_calc_lut_sq_out_width
+
+    // c0 width (unsigned Q0.W_F with implicit leading 1.xxx)
+    function automatic int hsf4_calc_lut_c0_width(
+        input int mantissa_width,
+        input int lut_guard_bits
+    );
+        return hsf4_calc_lut_frac_width(mantissa_width, lut_guard_bits);
+    endfunction : hsf4_calc_lut_c0_width
+
+    // c1 fractional width F1 = max(W_F - k - 1, 1)
+    function automatic int hsf4_calc_lut_c1_frac_width(
+        input int mantissa_width,
+        input int lut_depth_exp2,
+        input int lut_guard_bits
+    );
+        int wf;
+        int f1;
+        wf = hsf4_calc_lut_frac_width(mantissa_width, lut_guard_bits);
+        f1 = wf - lut_depth_exp2 - 1;
+        return (f1 > 1) ? f1 : 1;
+    endfunction : hsf4_calc_lut_c1_frac_width
+
+    // c1 total width (signed Q3.F1 in [-4, 4))
+    function automatic int hsf4_calc_lut_c1_width(
+        input int mantissa_width,
+        input int lut_depth_exp2,
+        input int lut_guard_bits
+    );
+        return hsf4_calc_lut_c1_frac_width(mantissa_width, lut_depth_exp2, lut_guard_bits) + 3;
+    endfunction : hsf4_calc_lut_c1_width
+
+    // c2 fractional width F2 = max(W_F - 2 * k - 2, 1) (0 when LINEAR)
+    function automatic int hsf4_calc_lut_c2_frac_width(
+        input int             mantissa_width,
+        input int             lut_depth_exp2,
+        input lut_poly_type_e lut_poly_type,
+        input int             lut_guard_bits
+    );
+        int wf;
+        int f2;
+        if (lut_poly_type != LUT_POLY_QUADRATIC) begin
+            return 0;
+        end
+        wf = hsf4_calc_lut_frac_width(mantissa_width, lut_guard_bits);
+        f2 = wf - 2 * lut_depth_exp2 - 2;
+        return (f2 > 1) ? f2 : 1;
+    endfunction : hsf4_calc_lut_c2_frac_width
+
+    // c2 total width (signed Q3.F2 in [-4, 4); 0 when LINEAR)
+    function automatic int hsf4_calc_lut_c2_width(
+        input int             mantissa_width,
+        input int             lut_depth_exp2,
+        input lut_poly_type_e lut_poly_type,
+        input int             lut_guard_bits
+    );
+        if (lut_poly_type != LUT_POLY_QUADRATIC) begin
+            return 0;
+        end
+        return hsf4_calc_lut_c2_frac_width(
+            mantissa_width, lut_depth_exp2, lut_poly_type, lut_guard_bits
+        ) + 3;
+    endfunction : hsf4_calc_lut_c2_width
+
+    // Packed LUT ROM data width = C0_W + C1_W (+ C2_W when QUADRATIC)
+    function automatic int hsf4_calc_lut_data_width(
+        input int             mantissa_width,
+        input int             lut_depth_exp2,
+        input lut_poly_type_e lut_poly_type,
+        input int             lut_guard_bits
+    );
+        return hsf4_calc_lut_c0_width(mantissa_width, lut_guard_bits)
+            + hsf4_calc_lut_c1_width(mantissa_width, lut_depth_exp2, lut_guard_bits)
+            + hsf4_calc_lut_c2_width(
+                mantissa_width, lut_depth_exp2, lut_poly_type, lut_guard_bits
+            );
+    endfunction : hsf4_calc_lut_data_width
+
+    // -------------------------------------------------------------------------
+    // HSF4 steep-tier resolvers (k = 4 / 6 / 7, addr = 2 + k)
+    // -------------------------------------------------------------------------
+
+    function automatic int hsf4_resolve_lut_depth_exp2(
+        input int    mantissa_width,
+        input bool_e en_ext_lut_rom,
+        input int    ext_lut_depth_exp2
+    );
+        if ((en_ext_lut_rom == BOOL_TRUE) && (ext_lut_depth_exp2 > 0)) begin
+            return ext_lut_depth_exp2;
+        end
+        else if (mantissa_width <= 7) begin
+            return 4;
+        end
+        else if (mantissa_width <= 11) begin
+            return 6;
+        end
+        else begin
+            return 7;
+        end
+    endfunction : hsf4_resolve_lut_depth_exp2
+
     function automatic int hsf4_lut_frac_width(
         input int    mantissa_width,
         input bool_e en_ext_lut_rom,
         input int    ext_lut_guard_bits
     );
-        int g;
-        g = hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits);
-        return mantissa_width + g;
+        return hsf4_calc_lut_frac_width(
+            mantissa_width, hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits)
+        );
     endfunction : hsf4_lut_frac_width
 
-    // LUT address width = 2 + k (4 * 2 ^ k total prefix-packed entries)
     function automatic int hsf4_lut_addr_width(
         input int    mantissa_width,
         input bool_e en_ext_lut_rom,
@@ -250,30 +389,19 @@ package hsf4_typedef_pkg;
         return 2 + k;
     endfunction : hsf4_lut_addr_width
 
-    // Residual delta width (capped at 18 bits when G == 4)
     function automatic int hsf4_lut_delta_width(
         input int    mantissa_width,
         input bool_e en_ext_lut_rom,
         input int    ext_lut_depth_exp2,
         input int    ext_lut_guard_bits
     );
-        int g;
-        int k;
-        int wf;
-        int rem;
-        g   = hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits);
-        k   = hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2);
-        wf  = mantissa_width + g;
-        rem = wf - k;
-        if ((g == HSF4_DEFAULT_GUARD_BITS) && (rem > 18)) begin
-            return 18;
-        end
-        else begin
-            return ((rem - 1) > 2) ? (rem - 1) : 2;
-        end
+        return hsf4_calc_lut_delta_width(
+            mantissa_width,
+            hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2),
+            hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits)
+        );
     endfunction : hsf4_lut_delta_width
 
-    // Truncated squarer input width (0 when LINEAR)
     function automatic int hsf4_lut_sq_in_width(
         input int             mantissa_width,
         input bool_e          en_ext_lut_rom,
@@ -281,25 +409,14 @@ package hsf4_typedef_pkg;
         input lut_poly_type_e ext_lut_poly_type,
         input int             ext_lut_guard_bits
     );
-        lut_poly_type_e poly;
-        int             k;
-        int             wf;
-        int             delta_w;
-        int             req_w;
-        poly = hsf4_resolve_lut_poly_type(mantissa_width, en_ext_lut_rom, ext_lut_poly_type);
-        if (poly != LUT_POLY_QUADRATIC) begin
-            return 0;
-        end
-        k       = hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2);
-        wf      = hsf4_lut_frac_width(mantissa_width, en_ext_lut_rom, ext_lut_guard_bits);
-        delta_w = hsf4_lut_delta_width(
-            mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2, ext_lut_guard_bits
+        return hsf4_calc_lut_sq_in_width(
+            mantissa_width,
+            hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2),
+            hsf4_resolve_lut_poly_type(mantissa_width, en_ext_lut_rom, ext_lut_poly_type),
+            hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits)
         );
-        req_w   = ((wf - 2 * k + 1) > 4) ? (wf - 2 * k + 1) : 4;
-        return (delta_w < req_w) ? delta_w : req_w;
     endfunction : hsf4_lut_sq_in_width
 
-    // Truncated squarer output width (0 when LINEAR)
     function automatic int hsf4_lut_sq_out_width(
         input int             mantissa_width,
         input bool_e          en_ext_lut_rom,
@@ -307,56 +424,50 @@ package hsf4_typedef_pkg;
         input lut_poly_type_e ext_lut_poly_type,
         input int             ext_lut_guard_bits
     );
-        lut_poly_type_e poly;
-        int             k;
-        int             wf;
-        poly = hsf4_resolve_lut_poly_type(mantissa_width, en_ext_lut_rom, ext_lut_poly_type);
-        if (poly != LUT_POLY_QUADRATIC) begin
-            return 0;
-        end
-        k  = hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2);
-        wf = hsf4_lut_frac_width(mantissa_width, en_ext_lut_rom, ext_lut_guard_bits);
-        return ((wf - 2 * k) > 4) ? (wf - 2 * k) : 4;
+        return hsf4_calc_lut_sq_out_width(
+            mantissa_width,
+            hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2),
+            hsf4_resolve_lut_poly_type(mantissa_width, en_ext_lut_rom, ext_lut_poly_type),
+            hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits)
+        );
     endfunction : hsf4_lut_sq_out_width
 
-    // c0 width (unsigned Q0.W_F with implicit leading 1.xxx)
     function automatic int hsf4_lut_c0_width(
         input int    mantissa_width,
         input bool_e en_ext_lut_rom,
         input int    ext_lut_guard_bits
     );
-        return hsf4_lut_frac_width(mantissa_width, en_ext_lut_rom, ext_lut_guard_bits);
+        return hsf4_calc_lut_c0_width(
+            mantissa_width, hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits)
+        );
     endfunction : hsf4_lut_c0_width
 
-    // c1 fractional width F1 = max(W_F - k - 1, 1)
     function automatic int hsf4_lut_c1_frac_width(
         input int    mantissa_width,
         input bool_e en_ext_lut_rom,
         input int    ext_lut_depth_exp2,
         input int    ext_lut_guard_bits
     );
-        int k;
-        int wf;
-        int f1;
-        k  = hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2);
-        wf = hsf4_lut_frac_width(mantissa_width, en_ext_lut_rom, ext_lut_guard_bits);
-        f1 = wf - k - 1;
-        return (f1 > 1) ? f1 : 1;
+        return hsf4_calc_lut_c1_frac_width(
+            mantissa_width,
+            hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2),
+            hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits)
+        );
     endfunction : hsf4_lut_c1_frac_width
 
-    // c1 total width (signed Q3.F1 in [-4, 4), pre-scaled for half-depth curves)
     function automatic int hsf4_lut_c1_width(
         input int    mantissa_width,
         input bool_e en_ext_lut_rom,
         input int    ext_lut_depth_exp2,
         input int    ext_lut_guard_bits
     );
-        return hsf4_lut_c1_frac_width(
-            mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2, ext_lut_guard_bits
-        ) + 3;
+        return hsf4_calc_lut_c1_width(
+            mantissa_width,
+            hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2),
+            hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits)
+        );
     endfunction : hsf4_lut_c1_width
 
-    // c2 fractional width F2 = max(W_F - 2 * k - 2, 1) (0 when LINEAR)
     function automatic int hsf4_lut_c2_frac_width(
         input int             mantissa_width,
         input bool_e          en_ext_lut_rom,
@@ -364,21 +475,14 @@ package hsf4_typedef_pkg;
         input lut_poly_type_e ext_lut_poly_type,
         input int             ext_lut_guard_bits
     );
-        lut_poly_type_e poly;
-        int             k;
-        int             wf;
-        int             f2;
-        poly = hsf4_resolve_lut_poly_type(mantissa_width, en_ext_lut_rom, ext_lut_poly_type);
-        if (poly != LUT_POLY_QUADRATIC) begin
-            return 0;
-        end
-        k  = hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2);
-        wf = hsf4_lut_frac_width(mantissa_width, en_ext_lut_rom, ext_lut_guard_bits);
-        f2 = wf - 2 * k - 2;
-        return (f2 > 1) ? f2 : 1;
+        return hsf4_calc_lut_c2_frac_width(
+            mantissa_width,
+            hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2),
+            hsf4_resolve_lut_poly_type(mantissa_width, en_ext_lut_rom, ext_lut_poly_type),
+            hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits)
+        );
     endfunction : hsf4_lut_c2_frac_width
 
-    // c2 total width (signed Q3.F2 in [-4, 4); 0 when LINEAR)
     function automatic int hsf4_lut_c2_width(
         input int             mantissa_width,
         input bool_e          en_ext_lut_rom,
@@ -386,17 +490,14 @@ package hsf4_typedef_pkg;
         input lut_poly_type_e ext_lut_poly_type,
         input int             ext_lut_guard_bits
     );
-        lut_poly_type_e poly;
-        poly = hsf4_resolve_lut_poly_type(mantissa_width, en_ext_lut_rom, ext_lut_poly_type);
-        if (poly != LUT_POLY_QUADRATIC) begin
-            return 0;
-        end
-        return hsf4_lut_c2_frac_width(
-            mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2, ext_lut_poly_type, ext_lut_guard_bits
-        ) + 3;
+        return hsf4_calc_lut_c2_width(
+            mantissa_width,
+            hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2),
+            hsf4_resolve_lut_poly_type(mantissa_width, en_ext_lut_rom, ext_lut_poly_type),
+            hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits)
+        );
     endfunction : hsf4_lut_c2_width
 
-    // Packed LUT ROM data width = C0_W + C1_W (+ C2_W when QUADRATIC)
     function automatic int hsf4_lut_data_width(
         input int             mantissa_width,
         input bool_e          en_ext_lut_rom,
@@ -404,14 +505,12 @@ package hsf4_typedef_pkg;
         input lut_poly_type_e ext_lut_poly_type,
         input int             ext_lut_guard_bits
     );
-        return hsf4_lut_c0_width(mantissa_width, en_ext_lut_rom, ext_lut_guard_bits)
-            + hsf4_lut_c1_width(
-                mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2, ext_lut_guard_bits
-            )
-            + hsf4_lut_c2_width(
-                mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2, ext_lut_poly_type,
-                ext_lut_guard_bits
-            );
+        return hsf4_calc_lut_data_width(
+            mantissa_width,
+            hsf4_resolve_lut_depth_exp2(mantissa_width, en_ext_lut_rom, ext_lut_depth_exp2),
+            hsf4_resolve_lut_poly_type(mantissa_width, en_ext_lut_rom, ext_lut_poly_type),
+            hsf4_resolve_lut_guard_bits(en_ext_lut_rom, ext_lut_guard_bits)
+        );
     endfunction : hsf4_lut_data_width
 
 endpackage : hsf4_typedef_pkg

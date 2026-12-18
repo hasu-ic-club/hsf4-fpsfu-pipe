@@ -368,12 +368,11 @@ end : g_ext_lut_rom
 
 // Stage II: LUT coefficient unpack and parallel truncated squarer
 hsf4_lut #(
-    .EXPONENT_WIDTH    (EXPONENT_WIDTH    ),
-    .MANTISSA_WIDTH    (MANTISSA_WIDTH    ),
-    .EN_EXT_LUT_ROM    (EN_EXT_LUT_ROM    ),
-    .EXT_LUT_DEPTH_EXP2(EXT_LUT_DEPTH_EXP2),
-    .EXT_LUT_POLY_TYPE (EXT_LUT_POLY_TYPE ),
-    .EXT_LUT_GUARD_BITS(EXT_LUT_GUARD_BITS)
+    .EXPONENT_WIDTH(EXPONENT_WIDTH),
+    .MANTISSA_WIDTH(MANTISSA_WIDTH),
+    .LUT_DEPTH_EXP2(LUT_DEPTH_EXP2),
+    .LUT_POLY_TYPE (LUT_POLY_TYPE ),
+    .LUT_GUARD_BITS(LUT_GUARD_BITS)
 )
 lut_inst (
     .lut_data_in       (lut_rom_data         ),
@@ -403,12 +402,11 @@ lut_pmul_pipe_inst (
 
 // Stage III: Polynomial multiplication
 hsf4_pmul #(
-    .EXPONENT_WIDTH    (EXPONENT_WIDTH    ),
-    .MANTISSA_WIDTH    (MANTISSA_WIDTH    ),
-    .EN_EXT_LUT_ROM    (EN_EXT_LUT_ROM    ),
-    .EXT_LUT_DEPTH_EXP2(EXT_LUT_DEPTH_EXP2),
-    .EXT_LUT_POLY_TYPE (EXT_LUT_POLY_TYPE ),
-    .EXT_LUT_GUARD_BITS(EXT_LUT_GUARD_BITS)
+    .EXPONENT_WIDTH(EXPONENT_WIDTH),
+    .MANTISSA_WIDTH(MANTISSA_WIDTH),
+    .LUT_DEPTH_EXP2(LUT_DEPTH_EXP2),
+    .LUT_POLY_TYPE (LUT_POLY_TYPE ),
+    .LUT_GUARD_BITS(LUT_GUARD_BITS)
 )
 pmul_inst (
     .poly_c0_adj_in   (pmul_in.poly_c0_adj  ),
@@ -438,13 +436,12 @@ pmul_pacc_pipe_inst (
 
 // Stage IV: Polynomial accumulation and normalization
 hsf4_pacc #(
-    .EXPONENT_WIDTH    (EXPONENT_WIDTH    ),
-    .MANTISSA_WIDTH    (MANTISSA_WIDTH    ),
-    .EN_FTZ_MODE       (EN_DAZ_FTZ_MODE   ),
-    .EN_EXT_LUT_ROM    (EN_EXT_LUT_ROM    ),
-    .EXT_LUT_DEPTH_EXP2(EXT_LUT_DEPTH_EXP2),
-    .EXT_LUT_POLY_TYPE (EXT_LUT_POLY_TYPE ),
-    .EXT_LUT_GUARD_BITS(EXT_LUT_GUARD_BITS)
+    .EXPONENT_WIDTH(EXPONENT_WIDTH ),
+    .MANTISSA_WIDTH(MANTISSA_WIDTH ),
+    .EN_FTZ_MODE   (EN_DAZ_FTZ_MODE),
+    .LUT_DEPTH_EXP2(LUT_DEPTH_EXP2 ),
+    .LUT_POLY_TYPE (LUT_POLY_TYPE  ),
+    .LUT_GUARD_BITS(LUT_GUARD_BITS )
 )
 pacc_inst (
     .poly_c0_adj_in  (pacc_in.poly_c0_adj  ),

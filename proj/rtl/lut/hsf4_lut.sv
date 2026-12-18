@@ -11,12 +11,13 @@
 // AUTHOR:    Onodera Tsusaki
 // EMAIL:     apertureelectronic@outlook.com
 //-------------------------------------------------------------------------
-// RELEASE VERSION: 0.1
-// VERSION DESCRIPTION: First Edition
+// RELEASE VERSION: 0.2
+// VERSION DESCRIPTION: Decouple resolved LUT parameters
 //-------------------------------------------------------------------------
 // RELEASES:
 // VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 // 0.1        O. Tsusaki    2026/12/17    First Edition
+// 0.2        O. Tsusaki    2026/12/19    Accept resolved LUT geometry params
 //-------------------------------------------------------------------------
 // PURPOSE: Polynomial coefficient look-up-table unit of HSF4 pipelined FPSFU.
 //-------------------------------------------------------------------------
@@ -24,12 +25,9 @@
 // PARAMETER NAME     RANGE           DESCRIPTION                 DEFAULT VALUE
 // EXPONENT_WIDTH     1-32            Exponent bit width          8
 // MANTISSA_WIDTH     1-23            Mantissa bit width          23
-// EN_EXT_LUT_ROM     bool_e          Use external 1-cycle sync   BOOL_FALSE
-//                                    LUT ROM instead of built-in
-// EXT_LUT_DEPTH_EXP2 0-12            External ROM depth exp2     0 (auto)
-//                                    (4 * 2 ^ N total, 0 = auto)
-// EXT_LUT_POLY_TYPE  lut_poly_type_e External polynomial type    LUT_POLY_AUTO
-// EXT_LUT_GUARD_BITS >=4             External internal guard     4
+// LUT_DEPTH_EXP2     1-12            Base LUT segment exp2 k     7
+// LUT_POLY_TYPE      lut_poly_type_e Polynomial degree           LUT_POLY_QUADRATIC
+// LUT_GUARD_BITS     >=4             Internal fractional guard   4
 //                                    bits
 //-FHDR--------------------------------------------------------------------
 
@@ -43,65 +41,47 @@
 
 // Polynomial coefficient look-up-table unit of HSF4 pipelined FPSFU.
 module hsf4_lut
-import hs_ifr_misc_typedefs_pkg::*;
 import hs_math_basic_pkg::max;
 import hsf4_typedef_pkg::*;
 #(
-    parameter int             EXPONENT_WIDTH      = 8,
-    parameter int             MANTISSA_WIDTH      = 23,
-    parameter bool_e          EN_EXT_LUT_ROM      = BOOL_FALSE,
-    parameter int             EXT_LUT_DEPTH_EXP2  = 0,
-    parameter lut_poly_type_e EXT_LUT_POLY_TYPE   = LUT_POLY_AUTO,
-    parameter int             EXT_LUT_GUARD_BITS  = HSF4_DEFAULT_GUARD_BITS,
-    `LP_MODULE int LUT_DEPTH_EXP2       = hsf4_resolve_lut_depth_exp2(MANTISSA_WIDTH,
-                              EN_EXT_LUT_ROM,
-                              EXT_LUT_DEPTH_EXP2
+    parameter int             EXPONENT_WIDTH = 8,
+    parameter int             MANTISSA_WIDTH = 23,
+    parameter int             LUT_DEPTH_EXP2 = 7,
+    parameter lut_poly_type_e LUT_POLY_TYPE  = LUT_POLY_QUADRATIC,
+    parameter int             LUT_GUARD_BITS = HSF4_DEFAULT_GUARD_BITS,
+    `LP_MODULE int LUT_DATA_WIDTH       = hsf4_calc_lut_data_width(MANTISSA_WIDTH,
+                              LUT_DEPTH_EXP2,
+                              LUT_POLY_TYPE,
+                              LUT_GUARD_BITS
     ),
-    `LP_MODULE lut_poly_type_e LUT_POLY_TYPE = hsf4_resolve_lut_poly_type(MANTISSA_WIDTH,
-                              EN_EXT_LUT_ROM,
-                              EXT_LUT_POLY_TYPE
+    `LP_MODULE int POLY_FRAC_W          = hsf4_calc_lut_frac_width(MANTISSA_WIDTH,
+                              LUT_GUARD_BITS
     ),
-    `LP_MODULE int LUT_DATA_WIDTH       = hsf4_lut_data_width(MANTISSA_WIDTH,
-                              EN_EXT_LUT_ROM,
-                              EXT_LUT_DEPTH_EXP2,
-                              EXT_LUT_POLY_TYPE,
-                              EXT_LUT_GUARD_BITS
+    `LP_MODULE int POLY_DELTA_W         = hsf4_calc_lut_delta_width(MANTISSA_WIDTH,
+                              LUT_DEPTH_EXP2,
+                              LUT_GUARD_BITS
     ),
-    `LP_MODULE int POLY_FRAC_W          = hsf4_lut_frac_width(MANTISSA_WIDTH,
-                              EN_EXT_LUT_ROM,
-                              EXT_LUT_GUARD_BITS
-    ),
-    `LP_MODULE int POLY_DELTA_W         = hsf4_lut_delta_width(MANTISSA_WIDTH,
-                              EN_EXT_LUT_ROM,
-                              EXT_LUT_DEPTH_EXP2,
-                              EXT_LUT_GUARD_BITS
-    ),
-    `LP_MODULE int POLY_DELTA_SQ_W      = hsf4_lut_sq_out_width(MANTISSA_WIDTH,
-                              EN_EXT_LUT_ROM,
-                              EXT_LUT_DEPTH_EXP2,
-                              EXT_LUT_POLY_TYPE,
-                              EXT_LUT_GUARD_BITS
+    `LP_MODULE int POLY_DELTA_SQ_W      = hsf4_calc_lut_sq_out_width(MANTISSA_WIDTH,
+                              LUT_DEPTH_EXP2,
+                              LUT_POLY_TYPE,
+                              LUT_GUARD_BITS
     ),
     `LP_MODULE int POLY_DELTA_SQ_PORT_W = (POLY_DELTA_SQ_W > 0) ? POLY_DELTA_SQ_W : 1,
-    `LP_MODULE int POLY_COEFF_C0_W      = hsf4_lut_c0_width(MANTISSA_WIDTH,
-                              EN_EXT_LUT_ROM,
-                              EXT_LUT_GUARD_BITS
+    `LP_MODULE int POLY_COEFF_C0_W      = hsf4_calc_lut_c0_width(MANTISSA_WIDTH,
+                              LUT_GUARD_BITS
     ),
-    `LP_MODULE int POLY_C1_FRAC_W       = hsf4_lut_c1_frac_width(MANTISSA_WIDTH,
-                              EN_EXT_LUT_ROM,
-                              EXT_LUT_DEPTH_EXP2,
-                              EXT_LUT_GUARD_BITS
+    `LP_MODULE int POLY_C1_FRAC_W       = hsf4_calc_lut_c1_frac_width(MANTISSA_WIDTH,
+                              LUT_DEPTH_EXP2,
+                              LUT_GUARD_BITS
     ),
-    `LP_MODULE int POLY_COEFF_C1_W      = hsf4_lut_c1_width(MANTISSA_WIDTH,
-                              EN_EXT_LUT_ROM,
-                              EXT_LUT_DEPTH_EXP2,
-                              EXT_LUT_GUARD_BITS
+    `LP_MODULE int POLY_COEFF_C1_W      = hsf4_calc_lut_c1_width(MANTISSA_WIDTH,
+                              LUT_DEPTH_EXP2,
+                              LUT_GUARD_BITS
     ),
-    `LP_MODULE int POLY_COEFF_C2_W      = hsf4_lut_c2_width(MANTISSA_WIDTH,
-                              EN_EXT_LUT_ROM,
-                              EXT_LUT_DEPTH_EXP2,
-                              EXT_LUT_POLY_TYPE,
-                              EXT_LUT_GUARD_BITS
+    `LP_MODULE int POLY_COEFF_C2_W      = hsf4_calc_lut_c2_width(MANTISSA_WIDTH,
+                              LUT_DEPTH_EXP2,
+                              LUT_POLY_TYPE,
+                              LUT_GUARD_BITS
     ),
     `LP_MODULE int POLY_COEFF_C2_PORT_W = (POLY_COEFF_C2_W > 0) ? POLY_COEFF_C2_W : 1,
     `LP_MODULE int POLY_P1_SHIFT        = (POLY_C1_FRAC_W + LUT_DEPTH_EXP2 + POLY_DELTA_W) - POLY_FRAC_W,
@@ -125,10 +105,10 @@ import hsf4_typedef_pkg::*;
     output lut_flags_s                               flags_out
 );
 
-localparam int POLY_SQ_IN_W = hsf4_lut_sq_in_width(
-    MANTISSA_WIDTH, EN_EXT_LUT_ROM, EXT_LUT_DEPTH_EXP2, EXT_LUT_POLY_TYPE, EXT_LUT_GUARD_BITS
+localparam int POLY_SQ_IN_W  = hsf4_calc_lut_sq_in_width(
+    MANTISSA_WIDTH, LUT_DEPTH_EXP2, LUT_POLY_TYPE, LUT_GUARD_BITS
 );
-localparam int C1_EXT_W     = max(POLY_COEFF_C1_W, POLY_P1_SHIFT + 2) + 1;
+localparam int  C1_EXT_W       = max(POLY_COEFF_C1_W, POLY_P1_SHIFT + 2) + 1;
 
 typedef logic        [POLY_COEFF_C0_W - 1:0] poly_coeff_c0_t;
 typedef logic signed [POLY_COEFF_C1_W - 1:0] poly_coeff_c1_t;

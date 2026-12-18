@@ -8,44 +8,19 @@ name: hasunosora:arith:fpsfu_pipe:0.1
 description: Pipelined Parameterized Precision Floating Point Special Function Unit (FPSFU)
 
 filesets:
-  include:
-    files:
-    - include/hsf4_macros.svh:
-        is_include_file: true
-    file_type: systemVerilogSource
   pkg:
     depend:
-    - ">=hasunosora:infra:include:0.1a0"
-    - ">=hasunosora:infra:typedefs_pkg:0.1a0"
+    - ">=hasunosora:arith:hsf4_common:0.1"
     files:
-    - pkg/hsf4_typedef_pkg.sv
     - pkg/hsf4_lut_tables_pkg.sv
     file_type: systemVerilogSource
   rtl:
     depend:
-    - ">=hasunosora:infra:include:0.1a0"
-    - ">=hasunosora:infra:typedefs_pkg:0.1a0"
-    - ">=hasunosora:unit:dff_noreset_ce:0.1a0"
-    - ">=hasunosora:dpath:sfr_ce:0.1a0"
-    - ">=hasunosora:dpath:skid_buffer:0.1a0"
-    - ">=hasunosora:math:basic_pkg:0.1a1"
+    - ">=hasunosora:arith:hsf4_common:0.1"
     files:
-    - rtl/common/hsf4_bvd.sv
-    - rtl/common/hsf4_hblzc.sv
-    - rtl/common/hsf4_lshift.sv
-    - rtl/common/hsf4_jam_rshift.sv
-    - rtl/common/hsf4_exp_extract.sv
-    - rtl/common/hsf4_scmul.sv
-    - rtl/preproc/hsf4_sp_result_gen.sv
     - rtl/preproc/hsf4_exp2_rr.sv
     - rtl/preproc/hsf4_preproc.sv
-    - rtl/lut/hsf4_squarer.sv
     - rtl/lut/hsf4_lut_rom.sv
-    - rtl/lut/hsf4_lut.sv
-    - rtl/pmul/hsf4_pmul.sv
-    - rtl/pacc/hsf4_pacc.sv
-    - rtl/postproc/hsf4_grs_round.sv
-    - rtl/postproc/hsf4_postproc.sv
     - rtl/hsf4_fpsfu_pipe.sv
     file_type: systemVerilogSource
   cocotb_wrapper:
@@ -81,7 +56,6 @@ parameters:
 targets:
   default: &default
     filesets:
-    - include
     - pkg
     - rtl
 
