@@ -1,0 +1,6 @@
++dvt_init+xcelium.xrun -top hsf4_fpsfu_pipe
+proj/pkg/*.sv
+proj/rtl/**/*.sv
+fusesoc_libraries/hasunosora-hdl-infra.git/proj/**/*.sv
++incdir+proj/include
++incdir+fusesoc_libraries/hasunosora-hdl-infra.git/proj/infra/include/include

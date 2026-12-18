@@ -1,0 +1,17 @@
+[project]
+name = "hsf4-fpsfu-pipe"
+version = "0.1.0"
+description = "Pipelined Parameterized Floating Point Special Function Unit (FPSFU)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "hasunosora-hdl-test-tools>=0.1.0"
+]
+
+[tool.uv.sources]
+hasunosora-hdl-test-tools = { git = "https://github.com/hasu-ic-club/hasunosora-hdl-test-tools.git", tag = "v0.1.0" }
+
+[tool.pytest.ini_options]
+addopts = "-ra -v"
+testpaths = ["test"]

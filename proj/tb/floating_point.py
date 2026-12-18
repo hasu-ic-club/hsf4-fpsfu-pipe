@@ -1,0 +1,663 @@
+#+FHDR--------------------------------------------------------------------
+# Copyright 2025-2026 Hasunosora IC Design Club
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+#-------------------------------------------------------------------------
+# FILE NAME: floating_point.py
+# AUTHOR:    Onodera Tsusaki
+# EMAIL:     apertureelectronic@outlook.com
+#-------------------------------------------------------------------------
+# RELEASE VERSION: 1.0
+# VERSION DESCRIPTION: First Edition
+#-------------------------------------------------------------------------
+# RELEASES:
+# VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
+# 1.0        O. Tsusaki    2026/12/17    First Edition (reused FP codec from
+#                                        HSF3 and added SFU reference model)
+#-------------------------------------------------------------------------
+# PURPOSE: Arbitrary-format floating-point codec and high-precision SFU
+#          reference model (exp2, sqrt, rcp, rsqrt) for cocotb verification.
+#
+#-FHDR--------------------------------------------------------------------
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal, localcontext
+from enum import Enum, IntEnum
+import math
+import struct
+
+
+# Working precision (decimal digits) for exact SFU mathematical evaluation
+SFU_REF_DEC_PREC = 60
+
+
+class FloatingPointRoundingMode(Enum):
+    NEAREST_EVEN = 0
+    TOWARD_ZERO = 1
+    TOWARD_POSITIVE = 2
+    TOWARD_NEGATIVE = 3
+
+
+class SfuOp(IntEnum):
+    """Dynamic SFU opcode matching RTL sfu_op_e."""
+
+    EXP2 = 0
+    SQRT = 1
+    RCP = 2
+    RSQRT = 3
+
+
+@dataclass(frozen=True)
+class SfuPrediction:
+    """High-precision SFU reference prediction for a single (op, opcode)."""
+
+    bits: int
+    is_nan: int
+    is_inf: int
+    is_div_zero: int
+    exact_match_required: bool
+    exact_value: Decimal | None = None
+    ulp_step: Decimal | None = None
+    near_ovfl_boundary: bool = False
+    near_ftz_boundary: bool = False
+    result_sign: int = 0
+
+    @property
+    def exception(self) -> int:
+        return int(bool(self.is_nan or self.is_inf or self.is_div_zero))
+
+
+class FloatingPoint:
+    """Arbitrary-precision IEEE-style binary floating-point codec (from HSF3)."""
+
+    def __init__(self, M: int = 23, E: int = 8, data: int = 0):
+        assert E > 0 and M > 0 and (E + M + 1) <= 64, (
+            "Invalid floating point format specification."
+        )
+
+        self.M = M
+        self.E = E
+
+        self.EXPONENT_ALL_ONES_MASK = (1 << E) - 1
+        self.MANTISSA_HIDDEN_BIT_MASK = 1 << M
+        self.MANTISSA_ALL_ONES_MASK = (1 << M) - 1
+        self.SIGN_BIT_MASK = 1 << (E + M)
+
+        self.EXPONENT_BIAS = (1 << (E - 1)) - 1
+        self.MAXIMUM_EXP = (1 << E) - 2 - self.EXPONENT_BIAS
+        self.MINIMUM_EXP = 1 - self.EXPONENT_BIAS
+        self.MINIMUM_SUBNORMALIZED_EXP = self.MINIMUM_EXP - M
+
+        self.data = data
+
+    def set_value(self, sign: int = 0, exponent: int = 0, mantissa: int = 0) -> None:
+        self.data = (
+            ((sign & 0x1) << (self.E + self.M))
+            | ((exponent & self.EXPONENT_ALL_ONES_MASK) << self.M)
+            | (mantissa & self.MANTISSA_ALL_ONES_MASK)
+        )
+
+    def set_binary(self, binary: int) -> None:
+        self.data = binary
+
+    def get_binary(self) -> int:
+        return self.data
+
+    def get_sign(self) -> int:
+        return (self.data >> (self.E + self.M)) & 0x1
+
+    def get_exponent(self) -> int:
+        return (self.data >> self.M) & self.EXPONENT_ALL_ONES_MASK
+
+    def get_mantissa(self) -> int:
+        return self.data & self.MANTISSA_ALL_ONES_MASK
+
+    def is_zero(self) -> bool:
+        return self.get_exponent() == 0 and self.get_mantissa() == 0
+
+    def is_sub_normalized(self) -> bool:
+        return self.get_exponent() == 0 and self.get_mantissa() != 0
+
+    def is_normalized(self) -> bool:
+        exp = self.get_exponent()
+        return exp != 0 and exp != self.EXPONENT_ALL_ONES_MASK
+
+    def is_infinity(self) -> bool:
+        return (
+            self.get_exponent() == self.EXPONENT_ALL_ONES_MASK
+            and self.get_mantissa() == 0
+        )
+
+    def is_nan(self) -> bool:
+        return (
+            self.get_exponent() == self.EXPONENT_ALL_ONES_MASK
+            and self.get_mantissa() != 0
+        )
+
+    @staticmethod
+    def ZERO(M: int, E: int, sign: int = 0) -> FloatingPoint:
+        return FloatingPoint(M, E, 0 if sign == 0 else (1 << (M + E)))
+
+    @staticmethod
+    def INF(M: int, E: int, sign: int = 0) -> FloatingPoint:
+        fp = FloatingPoint(M, E)
+        fp.set_value(sign, fp.EXPONENT_ALL_ONES_MASK, 0)
+        return fp
+
+    @staticmethod
+    def NaN(M: int, E: int) -> FloatingPoint:
+        fp = FloatingPoint(M, E)
+        fp.set_value(0, fp.EXPONENT_ALL_ONES_MASK, 1)
+        return fp
+
+    @staticmethod
+    def MAX_FINITE(M: int, E: int, sign: int = 0) -> FloatingPoint:
+        fp = FloatingPoint(M, E)
+        fp.set_value(sign, fp.EXPONENT_ALL_ONES_MASK - 1, fp.MANTISSA_ALL_ONES_MASK)
+        return fp
+
+    @staticmethod
+    def MIN_SUBNORMAL(M: int, E: int, sign: int = 0) -> FloatingPoint:
+        fp = FloatingPoint(M, E)
+        fp.set_value(sign, 0, 1)
+        return fp
+
+    @staticmethod
+    def from_fp32(value: float) -> FloatingPoint:
+        raw = struct.pack("!f", value)
+        fp = FloatingPoint(23, 8)
+        fp.set_binary(struct.unpack("!I", raw)[0])
+        return fp
+
+    def to_decimal(self) -> Decimal:
+        """Convert finite floating-point encoding to exact Decimal value."""
+        assert not self.is_nan() and not self.is_infinity(), (
+            "Cannot convert NaN/Inf to finite Decimal"
+        )
+        if self.is_zero():
+            return Decimal("-0") if self.get_sign() else Decimal("0")
+
+        with localcontext() as ctx:
+            ctx.prec = SFU_REF_DEC_PREC
+            sign = Decimal(-1) if self.get_sign() else Decimal(1)
+            if self.is_sub_normalized():
+                exp_val = self.MINIMUM_EXP - self.M
+                sig = Decimal(self.get_mantissa())
+            else:
+                exp_val = self.get_exponent() - self.EXPONENT_BIAS - self.M
+                sig = Decimal(self.MANTISSA_HIDDEN_BIT_MASK | self.get_mantissa())
+            return sign * sig * _pow2_decimal(exp_val)
+
+    def to_float(self) -> float:
+        if self.is_nan():
+            return float("nan")
+        if self.is_infinity():
+            return float("-inf") if self.get_sign() else float("inf")
+        if self.is_zero():
+            return -0.0 if self.get_sign() else 0.0
+        return float(self.to_decimal())
+
+    @staticmethod
+    def to_ordered_int(M: int, E: int, bits: int) -> int:
+        """Map non-NaN IEEE encoding to monotonic integer order (1 step = 1 ULP)."""
+        sign_bit = 1 << (E + M)
+        mag_mask = sign_bit - 1
+        mag = bits & mag_mask
+        return -mag if (bits & sign_bit) else mag
+
+    @staticmethod
+    def sf_eval(
+        M: int,
+        E: int,
+        bits: int,
+        opcode: SfuOp | int,
+        rounding_mode: FloatingPointRoundingMode = FloatingPointRoundingMode.NEAREST_EVEN,
+        en_daz_ftz: bool = False,
+    ) -> SfuPrediction:
+        """Evaluate exact high-precision SFU reference for (op, opcode)."""
+        op = SfuOp(opcode)
+        x = FloatingPoint(M, E, bits)
+        sign_x = x.get_sign()
+
+        # DAZ masks subnormal inputs to signed zero before classification
+        if en_daz_ftz and x.is_sub_normalized():
+            x = FloatingPoint.ZERO(M, E, sign_x)
+
+        # Special inputs (NaN, Inf, Zero, negative sqrt / rsqrt)
+        if x.is_nan():
+            return _pred_nan(M, E)
+
+        if x.is_infinity():
+            if op == SfuOp.EXP2:
+                if sign_x == 0:
+                    return _pred_inf(M, E, 0, div_zero=0)
+                return _pred_zero(M, E, 0)
+            if op == SfuOp.SQRT:
+                if sign_x == 0:
+                    return _pred_inf(M, E, 0, div_zero=0)
+                return _pred_nan(M, E)
+            if op == SfuOp.RCP:
+                return _pred_zero(M, E, sign_x)
+            if sign_x == 0:
+                return _pred_zero(M, E, 0)
+            return _pred_nan(M, E)
+
+        if x.is_zero():
+            if op == SfuOp.EXP2:
+                return _round_pow2_exact(M, E, 0, 0, rounding_mode, en_daz_ftz)
+            if op == SfuOp.SQRT:
+                return _pred_zero(M, E, sign_x)
+            return _pred_inf(M, E, sign_x, div_zero=1)
+
+        if op in (SfuOp.SQRT, SfuOp.RSQRT) and sign_x == 1:
+            return _pred_nan(M, E)
+
+        # Normalize finite non-zero operand to (e, m)
+        mant = x.get_mantissa()
+        exp_field = x.get_exponent()
+        if exp_field == 0:
+            lz = (M + 1) - mant.bit_length()
+            norm_mant = mant << lz
+            unbiased_e = x.MINIMUM_EXP - lz
+        else:
+            norm_mant = x.MANTISSA_HIDDEN_BIT_MASK | mant
+            unbiased_e = exp_field - x.EXPONENT_BIAS
+        frac = norm_mant & x.MANTISSA_ALL_ONES_MASK
+
+        # Exact power-of-two points (0 ULP required)
+        if op == SfuOp.SQRT and frac == 0 and (unbiased_e & 1) == 0:
+            return _round_pow2_exact(
+                M, E, 0, unbiased_e // 2, rounding_mode, en_daz_ftz
+            )
+        if op == SfuOp.RCP and frac == 0:
+            return _round_pow2_exact(
+                M, E, sign_x, -unbiased_e, rounding_mode, en_daz_ftz
+            )
+        if op == SfuOp.RSQRT and frac == 0 and (unbiased_e & 1) == 0:
+            return _round_pow2_exact(
+                M, E, 0, -(unbiased_e // 2), rounding_mode, en_daz_ftz
+            )
+        if op == SfuOp.EXP2 and _is_exact_integer(norm_mant, unbiased_e, M):
+            int_val = _exact_integer_value(sign_x, norm_mant, unbiased_e, M)
+            return _round_pow2_exact(
+                M, E, 0, int_val, rounding_mode, en_daz_ftz
+            )
+
+        # General finite evaluation in high-precision Decimal
+        with localcontext() as ctx:
+            ctx.prec = SFU_REF_DEC_PREC
+            res_sign = sign_x if op == SfuOp.RCP else 0
+
+            if op == SfuOp.EXP2:
+                # Early overflow/underflow check before Decimal.exp()
+                ovfl_lim = Decimal(x.MAXIMUM_EXP + 4)
+                udfl_lim = Decimal(x.MINIMUM_SUBNORMALIZED_EXP - 4)
+
+                x_dec = x.to_decimal()
+                if x_dec > ovfl_lim:
+                    return _pred_overflow(M, E, 0, rounding_mode)
+                if x_dec < udfl_lim:
+                    return _pred_underflow(
+                        M, E, 0, rounding_mode, en_daz_ftz
+                    )
+
+                y_abs = (x_dec * Decimal(2).ln()).exp()
+                return _pack_positive_decimal(
+                    M, E, res_sign, y_abs, rounding_mode, en_daz_ftz
+                )
+
+            # Factor SQRT, RCP, and RSQRT as 2^e_base * g(f)
+            f_dec = Decimal(frac) / Decimal(1 << M)
+            one_plus_f = Decimal(1) + f_dec
+
+            if op == SfuOp.SQRT:
+                # SQRT: 2^floor(e / 2) * g(f)
+                half_e = unbiased_e >> 1
+                base_e = half_e
+                if unbiased_e & 1:
+                    g_val = (Decimal(2) * one_plus_f).sqrt()
+                else:
+                    g_val = one_plus_f.sqrt()
+            elif op == SfuOp.RCP:
+                # 1 / (2^e * (1 + f)) = 2^(-e - 1) * (2 / (1 + f))
+                g_val = Decimal(2) / one_plus_f
+                base_e = -unbiased_e - 1
+            else:
+                # RSQRT: 2^(-floor(e / 2) - 1) * g(f)
+                half_e = unbiased_e >> 1
+                base_e = -half_e - 1
+                if unbiased_e & 1:
+                    g_val = Decimal(2).sqrt() / one_plus_f.sqrt()
+                else:
+                    g_val = Decimal(2) / one_plus_f.sqrt()
+
+            return _pack_factored_decimal(
+                M, E, res_sign, g_val, base_e, rounding_mode, en_daz_ftz
+            )
+
+
+def _pow2_decimal(exp_val: int) -> Decimal:
+    """Compute exact 2^exp_val in current Decimal context."""
+    if exp_val >= 0:
+        return Decimal(1 << exp_val)
+    return Decimal(1) / Decimal(1 << (-exp_val))
+
+
+def _is_exact_integer(norm_mant: int, unbiased_e: int, M: int) -> bool:
+    """Return True if 2^unbiased_e * (norm_mant / 2^M) is an exact integer."""
+    if unbiased_e < 0:
+        return False
+    if unbiased_e >= M:
+        return True
+    frac_bits = M - unbiased_e
+    return (norm_mant & ((1 << frac_bits) - 1)) == 0
+
+
+def _exact_integer_value(sign: int, norm_mant: int, unbiased_e: int, M: int) -> int:
+    """Return signed integer value when _is_exact_integer is True."""
+    if unbiased_e >= M:
+        mag = norm_mant << (unbiased_e - M)
+    else:
+        mag = norm_mant >> (M - unbiased_e)
+    return -mag if sign else mag
+
+
+def _ovfl_to_inf(sign: int, mode: FloatingPointRoundingMode) -> bool:
+    return (
+        mode == FloatingPointRoundingMode.NEAREST_EVEN
+        or (mode == FloatingPointRoundingMode.TOWARD_POSITIVE and sign == 0)
+        or (mode == FloatingPointRoundingMode.TOWARD_NEGATIVE and sign == 1)
+    )
+
+
+def _udfl_to_min_subnormal(sign: int, mode: FloatingPointRoundingMode) -> bool:
+    return (
+        (mode == FloatingPointRoundingMode.TOWARD_POSITIVE and sign == 0)
+        or (mode == FloatingPointRoundingMode.TOWARD_NEGATIVE and sign == 1)
+    )
+
+
+def _pred_nan(M: int, E: int) -> SfuPrediction:
+    return SfuPrediction(
+        bits=FloatingPoint.NaN(M, E).get_binary(),
+        is_nan=1,
+        is_inf=0,
+        is_div_zero=0,
+        exact_match_required=True,
+    )
+
+
+def _pred_inf(M: int, E: int, sign: int, div_zero: int = 0) -> SfuPrediction:
+    return SfuPrediction(
+        bits=FloatingPoint.INF(M, E, sign).get_binary(),
+        is_nan=0,
+        is_inf=1,
+        is_div_zero=div_zero,
+        exact_match_required=True,
+        result_sign=sign,
+    )
+
+
+def _pred_zero(M: int, E: int, sign: int) -> SfuPrediction:
+    return SfuPrediction(
+        bits=FloatingPoint.ZERO(M, E, sign).get_binary(),
+        is_nan=0,
+        is_inf=0,
+        is_div_zero=0,
+        exact_match_required=True,
+        result_sign=sign,
+    )
+
+
+def _pred_overflow(
+    M: int,
+    E: int,
+    sign: int,
+    mode: FloatingPointRoundingMode,
+    near_boundary: bool = False,
+) -> SfuPrediction:
+    if _ovfl_to_inf(sign, mode):
+        return SfuPrediction(
+            bits=FloatingPoint.INF(M, E, sign).get_binary(),
+            is_nan=0,
+            is_inf=1,
+            is_div_zero=0,
+            exact_match_required=not near_boundary,
+            near_ovfl_boundary=near_boundary,
+            result_sign=sign,
+        )
+    return SfuPrediction(
+        bits=FloatingPoint.MAX_FINITE(M, E, sign).get_binary(),
+        is_nan=0,
+        is_inf=0,
+        is_div_zero=0,
+        exact_match_required=not near_boundary,
+        near_ovfl_boundary=near_boundary,
+        result_sign=sign,
+    )
+
+
+def _pred_underflow(
+    M: int,
+    E: int,
+    sign: int,
+    mode: FloatingPointRoundingMode,
+    en_daz_ftz: bool,
+    near_ftz_boundary: bool = False,
+) -> SfuPrediction:
+    if not en_daz_ftz and _udfl_to_min_subnormal(sign, mode):
+        bits = FloatingPoint.MIN_SUBNORMAL(M, E, sign).get_binary()
+    else:
+        bits = FloatingPoint.ZERO(M, E, sign).get_binary()
+    return SfuPrediction(
+        bits=bits,
+        is_nan=0,
+        is_inf=0,
+        is_div_zero=0,
+        exact_match_required=not near_ftz_boundary,
+        near_ftz_boundary=near_ftz_boundary,
+        result_sign=sign,
+    )
+
+
+def _round_pow2_exact(
+    M: int,
+    E: int,
+    sign: int,
+    exp_val: int,
+    mode: FloatingPointRoundingMode,
+    en_daz_ftz: bool,
+) -> SfuPrediction:
+    """Encode exact (-1)^sign * 2^exp_val (handles normal, subnormal, E = 1, ovfl/udfl)."""
+    fp = FloatingPoint(M, E)
+    if exp_val > fp.MAXIMUM_EXP:
+        return _pred_overflow(M, E, sign, mode)
+    if exp_val >= fp.MINIMUM_EXP:
+        fp.set_value(sign, exp_val + fp.EXPONENT_BIAS, 0)
+        return SfuPrediction(
+            bits=fp.get_binary(),
+            is_nan=0,
+            is_inf=0,
+            is_div_zero=0,
+            exact_match_required=True,
+            result_sign=sign,
+        )
+    if en_daz_ftz:
+        return _pred_zero(M, E, sign)
+    if exp_val >= fp.MINIMUM_SUBNORMALIZED_EXP:
+        shift = fp.MINIMUM_EXP - exp_val
+        fp.set_value(sign, 0, fp.MANTISSA_HIDDEN_BIT_MASK >> shift)
+        return SfuPrediction(
+            bits=fp.get_binary(),
+            is_nan=0,
+            is_inf=0,
+            is_div_zero=0,
+            exact_match_required=True,
+            result_sign=sign,
+        )
+    # Exact non-zero power of two smaller than min_subnormal
+    return _pred_underflow(M, E, sign, mode, en_daz_ftz)
+
+
+def _pack_positive_decimal(
+    M: int,
+    E: int,
+    sign: int,
+    y_abs: Decimal,
+    mode: FloatingPointRoundingMode,
+    en_daz_ftz: bool,
+) -> SfuPrediction:
+    """Factor positive finite Decimal into g in [1, 2) * 2^e and pack."""
+    # Estimate floor(log2(y_abs)) via natural log, then adjust to [1, 2)
+    e_est = int(math.floor(float(y_abs.ln() / Decimal(2).ln())))
+    g_val = y_abs * _pow2_decimal(-e_est)
+    while g_val >= Decimal(2):
+        g_val /= Decimal(2)
+        e_est += 1
+    while g_val < Decimal(1):
+        g_val *= Decimal(2)
+        e_est -= 1
+    return _pack_factored_decimal(M, E, sign, g_val, e_est, mode, en_daz_ftz)
+
+
+def _round_decimal_int(
+    scaled: Decimal,
+    sign: int,
+    mode: FloatingPointRoundingMode,
+) -> int:
+    """Round positive Decimal `scaled` to integer according to IEEE 754 mode."""
+    floor_int = int(scaled)
+    frac = scaled - Decimal(floor_int)
+    if frac == Decimal(0):
+        return floor_int
+    if mode == FloatingPointRoundingMode.NEAREST_EVEN:
+        half = Decimal("0.5")
+        if frac > half or (frac == half and (floor_int & 1) == 1):
+            return floor_int + 1
+        return floor_int
+    if mode == FloatingPointRoundingMode.TOWARD_ZERO:
+        return floor_int
+    if mode == FloatingPointRoundingMode.TOWARD_POSITIVE:
+        return floor_int + (1 if sign == 0 else 0)
+    if mode == FloatingPointRoundingMode.TOWARD_NEGATIVE:
+        return floor_int + (1 if sign == 1 else 0)
+    raise ValueError(f"Unsupported rounding mode: {mode}")
+
+
+def _pack_factored_decimal(
+    M: int,
+    E: int,
+    sign: int,
+    g_val: Decimal,
+    exp_val: int,
+    mode: FloatingPointRoundingMode,
+    en_daz_ftz: bool,
+) -> SfuPrediction:
+    """Round and pack (-1)^sign * g_val * 2^exp_val (g_val in [1, 2))."""
+    fp = FloatingPoint(M, E)
+
+    # Normalize g_val strictly into [1, 2)
+    while g_val >= Decimal(2):
+        g_val /= Decimal(2)
+        exp_val += 1
+    while g_val < Decimal(1):
+        g_val *= Decimal(2)
+        exp_val -= 1
+
+    # Overflow check (allow 0.5 ULP margin at overflow boundary)
+    max_exp_ulp_scale = Decimal(1 << M)
+    if exp_val > fp.MAXIMUM_EXP:
+        near_ovfl = (
+            exp_val == fp.MAXIMUM_EXP + 1
+            and (g_val - Decimal(1)) * max_exp_ulp_scale < Decimal("0.5")
+        )
+        return _pred_overflow(M, E, sign, mode, near_boundary=near_ovfl)
+
+    # FTZ mode: flush any result with exp_val < MINIMUM_EXP to signed zero
+    if en_daz_ftz and exp_val < fp.MINIMUM_EXP:
+        near_ftz = (
+            exp_val == fp.MINIMUM_EXP - 1
+            and (Decimal(2) - g_val) * max_exp_ulp_scale < Decimal("0.5")
+        )
+        return _pred_underflow(
+            M, E, sign, mode, en_daz_ftz=True, near_ftz_boundary=near_ftz
+        )
+
+    # Underflow below subnormal range
+    if exp_val < fp.MINIMUM_SUBNORMALIZED_EXP - 1:
+        return _pred_underflow(M, E, sign, mode, en_daz_ftz)
+
+    exact_val = (Decimal(-1) if sign else Decimal(1)) * g_val * _pow2_decimal(exp_val)
+
+    # Normal range vs subnormal range
+    if exp_val >= fp.MINIMUM_EXP:
+        ulp_step = _pow2_decimal(exp_val - M)
+        scaled = g_val * Decimal(1 << M)
+        rounded = _round_decimal_int(scaled, sign, mode)
+        out_exp = exp_val
+        if rounded >= (1 << (M + 1)):
+            rounded >>= 1
+            out_exp += 1
+
+        near_ovfl = (
+            exp_val == fp.MAXIMUM_EXP
+            and (Decimal(2) - g_val) * max_exp_ulp_scale < Decimal("1.0")
+        )
+        if out_exp > fp.MAXIMUM_EXP:
+            return _pred_overflow(M, E, sign, mode, near_boundary=near_ovfl)
+
+        near_ftz = (
+            en_daz_ftz
+            and exp_val == fp.MINIMUM_EXP
+            and (g_val - Decimal(1)) * max_exp_ulp_scale < Decimal("0.5")
+        )
+        fp.set_value(sign, out_exp + fp.EXPONENT_BIAS, rounded & fp.MANTISSA_ALL_ONES_MASK)
+        return SfuPrediction(
+            bits=fp.get_binary(),
+            is_nan=0,
+            is_inf=0,
+            is_div_zero=0,
+            exact_match_required=False,
+            exact_value=exact_val,
+            ulp_step=ulp_step,
+            near_ovfl_boundary=near_ovfl,
+            near_ftz_boundary=near_ftz,
+            result_sign=sign,
+        )
+
+    # Subnormal range (non-FTZ)
+    ulp_step = _pow2_decimal(fp.MINIMUM_SUBNORMALIZED_EXP)
+    sub_shift = fp.MINIMUM_EXP - exp_val
+    scaled = g_val * _pow2_decimal(M - sub_shift)
+    rounded = _round_decimal_int(scaled, sign, mode)
+
+    if rounded >= (1 << M):
+        # Subnormal rounds up to minimum normal (or overflows when E = 1)
+        if fp.MINIMUM_EXP > fp.MAXIMUM_EXP:
+            near_ovfl = (Decimal(1 << M) - scaled) < Decimal("1.0")
+            return _pred_overflow(M, E, sign, mode, near_boundary=near_ovfl)
+        fp.set_value(sign, 1, 0)
+    else:
+        fp.set_value(sign, 0, rounded)
+
+    near_ovfl = (
+        fp.MINIMUM_EXP > fp.MAXIMUM_EXP
+        and (Decimal(1 << M) - scaled) < Decimal("1.0")
+    )
+    return SfuPrediction(
+        bits=fp.get_binary(),
+        is_nan=0,
+        is_inf=0,
+        is_div_zero=0,
+        exact_match_required=False,
+        exact_value=exact_val,
+        ulp_step=ulp_step,
+        near_ovfl_boundary=near_ovfl,
+        result_sign=sign,
+    )
