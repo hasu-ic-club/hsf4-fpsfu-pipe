@@ -11,14 +11,15 @@
 // AUTHOR:    Onodera Tsusaki
 // EMAIL:     apertureelectronic@outlook.com
 //-------------------------------------------------------------------------
-// RELEASE VERSION: 0.2
-// VERSION DESCRIPTION: Decouple pure LUT geometry functions
+// RELEASE VERSION: 0.3
+// VERSION DESCRIPTION: Add pacc_s1_flags_s for split PACC S1/S2
 //-------------------------------------------------------------------------
 // RELEASES:
 // VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 // 0.1        O. Tsusaki    2026/12/17    First Edition
 // 0.2        O. Tsusaki    2026/12/19    Split pure LUT geometry helpers
 //                                        from tier resolvers
+// 0.3        O. Tsusaki    2026/12/19    Add pacc_s1_flags_s for PACC S1/S2
 //-------------------------------------------------------------------------
 // PURPOSE: Type definitions, constants, and LUT geometry helper functions
 //          for HSF4 pipelined floating-point special function units.
@@ -130,6 +131,19 @@ package hsf4_typedef_pkg;
         logic fast_ovfl;
         logic fast_udfl;
     } pmul_flags_s;
+
+    typedef struct packed
+    {
+        logic result_sign;
+        logic result_pass;
+        logic pass_nan;
+        logic pass_inf;
+        logic pass_zero;
+        logic pass_div_zero;
+        logic norm_sticky_extra;
+        logic fast_ovfl;
+        logic fast_udfl;
+    } pacc_s1_flags_s;
 
     typedef struct packed
     {

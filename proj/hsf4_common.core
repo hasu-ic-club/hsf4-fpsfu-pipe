@@ -40,6 +40,8 @@ filesets:
     - rtl/lut/hsf4_squarer.sv
     - rtl/lut/hsf4_lut.sv
     - rtl/pmul/hsf4_pmul.sv
+    - rtl/pacc/hsf4_pacc_s1.sv
+    - rtl/pacc/hsf4_pacc_s2.sv
     - rtl/pacc/hsf4_pacc.sv
     - rtl/postproc/hsf4_grs_round.sv
     - rtl/postproc/hsf4_postproc.sv

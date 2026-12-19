@@ -206,6 +206,7 @@ localparam int POLY_TERM_P2_W            = (LUT_POLY_TYPE == LUT_POLY_QUADRATIC)
 // Signed unbiased output exponent width
 localparam int     EXP_BASE_W            = max(EXPONENT_WIDTH, $clog2(MANTISSA_WIDTH + 4));
 localparam int     OUT_EXP_W             = EXP_BASE_W + 2;
+localparam int     EXP_SUM_W             = OUT_EXP_W + 1;
 
 // Post-processing subnormal shift bus width
 localparam int     SFT_DATA_W            = MANTISSA_WIDTH + 4;
@@ -225,7 +226,9 @@ typedef logic signed [POLY_TERM_P1_W - 1:0]       poly_term_p1_t;
 typedef logic signed [POLY_TERM_P2_W - 1:0]       poly_term_p2_t;
 
 // Floating point data types
+typedef logic        [POLY_FRAC_W - 1:0]          norm_frac_t;
 typedef logic signed [OUT_EXP_W - 1:0]            out_exp_t;
+typedef logic signed [EXP_SUM_W - 1:0]            exp_sum_t;
 typedef logic        [SFT_DATA_W - 1:0]           sft_data_t;
 typedef logic        [SFT_AMT_W - 1:0]            sft_amt_t;
 typedef logic        [EXPONENT_WIDTH - 1:0]       post_exp_t;
@@ -274,6 +277,13 @@ typedef struct packed
 
 typedef struct packed
 {
+    norm_frac_t     norm_frac;
+    exp_sum_t       exp_adj;
+    pacc_s1_flags_s flags;
+} pacc_s1_s2_dp_s;
+
+typedef struct packed
+{
     sft_data_t   sft_data;
     sft_amt_t    rsft_amount;
     post_exp_t   exp_post;
@@ -310,6 +320,9 @@ lut_pmul_dp_s      pmul_in;
 
 pmul_pacc_dp_s     pmul_out;
 pmul_pacc_dp_s     pacc_in;
+
+pacc_s1_s2_dp_s    pacc_s1_out;
+pacc_s1_s2_dp_s    pacc_s2_in;
 
 pacc_postproc_dp_s pacc_out;
 pacc_postproc_dp_s postproc_in;
@@ -504,11 +517,24 @@ pacc_inst (
     .poly_term_p2_in (pacc_in.poly_term_p2 ),
     .exp_in          (pacc_in.exp_out      ),
     .flags_in        (pacc_in.flags        ),
+
+    .s1_norm_frac_out(pacc_s1_out.norm_frac),
+    .s1_exp_adj_out  (pacc_s1_out.exp_adj  ),
+    .s1_flags_out    (pacc_s1_out.flags    ),
+
+    .s2_norm_frac_in (pacc_s2_in.norm_frac ),
+    .s2_exp_adj_in   (pacc_s2_in.exp_adj   ),
+    .s2_flags_in     (pacc_s2_in.flags     ),
+
     .sft_data_out    (pacc_out.sft_data    ),
     .rsft_amount_out (pacc_out.rsft_amount ),
     .exp_post_out    (pacc_out.exp_post    ),
     .flags_out       (pacc_out.flags       )
 );
+
+// Intra-stage connection between PACC S1 and S2
+// TODO: We can insert register slice here for parameterized pipeline depth
+assign pacc_s2_in                        = pacc_s1_out;
 
 // Pipeline register between pacc and postproc
 hs_unit_dff_noreset_ce #(
