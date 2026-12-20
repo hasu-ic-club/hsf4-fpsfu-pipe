@@ -174,17 +174,18 @@ always_comb begin : norm_and_bypass
     end
 end : norm_and_bypass
 
+assign flags_out.norm_sticky_extra = norm_sticky_extra;
+
 // Pass flags
 always_comb begin : pass_flags
-    flags_out.result_sign       = flags_in.result_sign;
-    flags_out.result_pass       = flags_in.result_pass;
-    flags_out.pass_nan          = flags_in.pass_nan;
-    flags_out.pass_inf          = flags_in.pass_inf;
-    flags_out.pass_zero         = flags_in.pass_zero;
-    flags_out.pass_div_zero     = flags_in.pass_div_zero;
-    flags_out.norm_sticky_extra = norm_sticky_extra;
-    flags_out.fast_ovfl         = flags_in.fast_ovfl;
-    flags_out.fast_udfl         = flags_in.fast_udfl;
+    flags_out.result_sign   = flags_in.result_sign;
+    flags_out.result_pass   = flags_in.result_pass;
+    flags_out.pass_nan      = flags_in.pass_nan;
+    flags_out.pass_inf      = flags_in.pass_inf;
+    flags_out.pass_zero     = flags_in.pass_zero;
+    flags_out.pass_div_zero = flags_in.pass_div_zero;
+    flags_out.fast_ovfl     = flags_in.fast_ovfl;
+    flags_out.fast_udfl     = flags_in.fast_udfl;
 end : pass_flags
 
 endmodule : hsf4_pacc_s1

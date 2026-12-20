@@ -53,6 +53,7 @@ class SfuOp(IntEnum):
     RCP = 2
     RSQRT = 3
     EXP = 4
+    SILU = 5
 
 
 @dataclass(frozen=True)
@@ -225,157 +226,286 @@ class FloatingPoint:
         """Evaluate exact high-precision SFU reference for (op, opcode)."""
         op = SfuOp(opcode)
         x = FloatingPoint(M, E, bits)
-        sign_x = x.get_sign()
-
         # DAZ masks subnormal inputs to signed zero before classification
         if en_daz_ftz and x.is_sub_normalized():
-            x = FloatingPoint.ZERO(M, E, sign_x)
+            x = FloatingPoint.ZERO(M, E, x.get_sign())
 
-        # Special inputs (NaN, Inf, Zero, negative sqrt / rsqrt)
-        if x.is_nan():
-            return _pred_nan(M, E)
+        special = _eval_sfu_special(x, op, rounding_mode, en_daz_ftz)
+        if special is not None:
+            return special
 
-        if x.is_infinity():
-            if op in (SfuOp.EXP2, SfuOp.EXP):
-                if sign_x == 0:
-                    return _pred_inf(M, E, 0, div_zero=0)
-                return _pred_zero(M, E, 0)
-            if op == SfuOp.SQRT:
-                if sign_x == 0:
-                    return _pred_inf(M, E, 0, div_zero=0)
-                return _pred_nan(M, E)
-            if op == SfuOp.RCP:
-                return _pred_zero(M, E, sign_x)
+        if op == SfuOp.EXP2:
+            return _eval_sfu_exp2(x, rounding_mode, en_daz_ftz)
+        if op == SfuOp.EXP:
+            return _eval_sfu_exp(x, rounding_mode, en_daz_ftz)
+        if op == SfuOp.SILU:
+            return _eval_sfu_silu(x, rounding_mode, en_daz_ftz)
+        if op == SfuOp.SQRT:
+            return _eval_sfu_sqrt(x, rounding_mode, en_daz_ftz)
+        if op == SfuOp.RCP:
+            return _eval_sfu_rcp(x, rounding_mode, en_daz_ftz)
+        return _eval_sfu_rsqrt(x, rounding_mode, en_daz_ftz)
+
+
+def _normalize_finite(fp: FloatingPoint) -> tuple[int, int, int]:
+    """Normalize finite non-zero operand to (norm_mant, frac, unbiased_e)."""
+    mant = fp.get_mantissa()
+    exp_field = fp.get_exponent()
+    if exp_field == 0:
+        lz = (fp.M + 1) - mant.bit_length()
+        norm_mant = mant << lz
+        unbiased_e = fp.MINIMUM_EXP - lz
+    else:
+        norm_mant = fp.MANTISSA_HIDDEN_BIT_MASK | mant
+        unbiased_e = exp_field - fp.EXPONENT_BIAS
+    return norm_mant, norm_mant & fp.MANTISSA_ALL_ONES_MASK, unbiased_e
+
+
+def _eval_sfu_special(
+    x: FloatingPoint,
+    op: SfuOp,
+    rounding_mode: FloatingPointRoundingMode,
+    en_daz_ftz: bool,
+) -> SfuPrediction | None:
+    """Handle NaN, Inf, Zero, and negative-domain special cases."""
+    M, E = x.M, x.E
+    sign_x = x.get_sign()
+
+    if x.is_nan():
+        return _pred_nan(M, E)
+
+    if x.is_infinity():
+        if op in (SfuOp.EXP2, SfuOp.EXP):
             if sign_x == 0:
-                return _pred_zero(M, E, 0)
+                return _pred_inf(M, E, 0, div_zero=0)
+            return _pred_zero(M, E, 0)
+        if op == SfuOp.SILU:
+            if sign_x == 0:
+                return _pred_inf(M, E, 0, div_zero=0)
+            return _pred_zero(M, E, 1)
+        if op == SfuOp.SQRT:
+            if sign_x == 0:
+                return _pred_inf(M, E, 0, div_zero=0)
             return _pred_nan(M, E)
+        if op == SfuOp.RCP:
+            return _pred_zero(M, E, sign_x)
+        if sign_x == 0:
+            return _pred_zero(M, E, 0)
+        return _pred_nan(M, E)
 
-        if x.is_zero():
-            if op in (SfuOp.EXP2, SfuOp.EXP):
-                return _round_pow2_exact(M, E, 0, 0, rounding_mode, en_daz_ftz)
-            if op == SfuOp.SQRT:
-                return _pred_zero(M, E, sign_x)
-            return _pred_inf(M, E, sign_x, div_zero=1)
+    if x.is_zero():
+        if op in (SfuOp.EXP2, SfuOp.EXP):
+            return _round_pow2_exact(M, E, 0, 0, rounding_mode, en_daz_ftz)
+        if op in (SfuOp.SQRT, SfuOp.SILU):
+            return _pred_zero(M, E, sign_x)
+        return _pred_inf(M, E, sign_x, div_zero=1)
 
-        if op in (SfuOp.SQRT, SfuOp.RSQRT) and sign_x == 1:
-            return _pred_nan(M, E)
+    if op in (SfuOp.SQRT, SfuOp.RSQRT) and sign_x == 1:
+        return _pred_nan(M, E)
 
-        # Normalize finite non-zero operand to (e, m)
-        mant = x.get_mantissa()
-        exp_field = x.get_exponent()
-        if exp_field == 0:
-            lz = (M + 1) - mant.bit_length()
-            norm_mant = mant << lz
-            unbiased_e = x.MINIMUM_EXP - lz
-        else:
-            norm_mant = x.MANTISSA_HIDDEN_BIT_MASK | mant
-            unbiased_e = exp_field - x.EXPONENT_BIAS
-        frac = norm_mant & x.MANTISSA_ALL_ONES_MASK
+    return None
 
-        # Exact power-of-two points (0 ULP required)
-        if op == SfuOp.SQRT and frac == 0 and (unbiased_e & 1) == 0:
-            return _round_pow2_exact(
-                M, E, 0, unbiased_e // 2, rounding_mode, en_daz_ftz
-            )
-        if op == SfuOp.RCP and frac == 0:
-            return _round_pow2_exact(
-                M, E, sign_x, -unbiased_e, rounding_mode, en_daz_ftz
-            )
-        if op == SfuOp.RSQRT and frac == 0 and (unbiased_e & 1) == 0:
-            return _round_pow2_exact(
-                M, E, 0, -(unbiased_e // 2), rounding_mode, en_daz_ftz
-            )
-        if op == SfuOp.EXP2 and _is_exact_integer(norm_mant, unbiased_e, M):
-            int_val = _exact_integer_value(sign_x, norm_mant, unbiased_e, M)
-            return _round_pow2_exact(
-                M, E, 0, int_val, rounding_mode, en_daz_ftz
-            )
 
-        # General finite evaluation in high-precision Decimal
-        with localcontext() as ctx:
-            ctx.prec = SFU_REF_DEC_PREC
-            res_sign = sign_x if op == SfuOp.RCP else 0
+def _eval_sfu_exp2(
+    x: FloatingPoint,
+    rounding_mode: FloatingPointRoundingMode,
+    en_daz_ftz: bool,
+) -> SfuPrediction:
+    """Evaluate exact high-precision reference for 2^x."""
+    M, E = x.M, x.E
+    sign_x = x.get_sign()
+    norm_mant, _, unbiased_e = _normalize_finite(x)
 
-            if op == SfuOp.EXP2:
-                # Early overflow/underflow check before Decimal.exp()
-                ovfl_lim = Decimal(x.MAXIMUM_EXP + 4)
-                udfl_lim = Decimal(x.MINIMUM_SUBNORMALIZED_EXP - 4)
+    if _is_exact_integer(norm_mant, unbiased_e, M):
+        int_val = _exact_integer_value(sign_x, norm_mant, unbiased_e, M)
+        return _round_pow2_exact(M, E, 0, int_val, rounding_mode, en_daz_ftz)
 
-                x_dec = x.to_decimal()
-                if x_dec > ovfl_lim:
-                    return _pred_overflow(M, E, 0, rounding_mode)
-                if x_dec < udfl_lim:
-                    return _pred_underflow(
-                        M, E, 0, rounding_mode, en_daz_ftz
-                    )
+    with localcontext() as ctx:
+        ctx.prec = SFU_REF_DEC_PREC
+        ovfl_lim = Decimal(x.MAXIMUM_EXP + 4)
+        udfl_lim = Decimal(x.MINIMUM_SUBNORMALIZED_EXP - 4)
 
-                y_abs = (x_dec * Decimal(2).ln()).exp()
-                return _pack_positive_decimal(
-                    M, E, res_sign, y_abs, rounding_mode, en_daz_ftz
-                )
+        x_dec = x.to_decimal()
+        if x_dec > ovfl_lim:
+            return _pred_overflow(M, E, 0, rounding_mode)
+        if x_dec < udfl_lim:
+            return _pred_underflow(M, E, 0, rounding_mode, en_daz_ftz)
 
-            if op == SfuOp.EXP:
-                # Early saturation guard before constructing huge powers of two
-                sat_exp_bound = max(
-                    abs(x.MAXIMUM_EXP) + 4,
-                    abs(x.MINIMUM_SUBNORMALIZED_EXP) + 4,
-                ).bit_length() + 1
-                if unbiased_e >= sat_exp_bound:
-                    if sign_x == 0:
-                        return _pred_overflow(M, E, 0, rounding_mode)
-                    return _pred_underflow(
-                        M, E, 0, rounding_mode, en_daz_ftz
-                    )
+        y_abs = (x_dec * Decimal(2).ln()).exp()
+        return _pack_positive_decimal(M, E, 0, y_abs, rounding_mode, en_daz_ftz)
 
-                # Factor e^x = 2^(x / ln 2) = 2^n * e^(r * ln 2) with r in [0, 1)
-                ctx.prec = max(SFU_REF_DEC_PREC, 80)
-                ln2 = Decimal(2).ln()
-                z_dec = x.to_decimal() / ln2
 
-                ovfl_lim = Decimal(x.MAXIMUM_EXP + 4)
-                udfl_lim = Decimal(x.MINIMUM_SUBNORMALIZED_EXP - 4)
-                if z_dec > ovfl_lim:
-                    return _pred_overflow(M, E, 0, rounding_mode)
-                if z_dec < udfl_lim:
-                    return _pred_underflow(
-                        M, E, 0, rounding_mode, en_daz_ftz
-                    )
+def _eval_sfu_exp(
+    x: FloatingPoint,
+    rounding_mode: FloatingPointRoundingMode,
+    en_daz_ftz: bool,
+) -> SfuPrediction:
+    """Evaluate exact high-precision reference for e^x."""
+    M, E = x.M, x.E
+    sign_x = x.get_sign()
+    _, _, unbiased_e = _normalize_finite(x)
 
-                n_int = int(z_dec.to_integral_value(rounding=ROUND_FLOOR))
-                r_dec = z_dec - Decimal(n_int)
-                g_val = (r_dec * ln2).exp()
+    with localcontext() as ctx:
+        ctx.prec = max(SFU_REF_DEC_PREC, 80)
+        sat_exp_bound = max(
+            abs(x.MAXIMUM_EXP) + 4,
+            abs(x.MINIMUM_SUBNORMALIZED_EXP) + 4,
+        ).bit_length() + 1
+        if unbiased_e >= sat_exp_bound:
+            if sign_x == 0:
+                return _pred_overflow(M, E, 0, rounding_mode)
+            return _pred_underflow(M, E, 0, rounding_mode, en_daz_ftz)
+
+        ln2 = Decimal(2).ln()
+        z_dec = x.to_decimal() / ln2
+
+        ovfl_lim = Decimal(x.MAXIMUM_EXP + 4)
+        udfl_lim = Decimal(x.MINIMUM_SUBNORMALIZED_EXP - 4)
+        if z_dec > ovfl_lim:
+            return _pred_overflow(M, E, 0, rounding_mode)
+        if z_dec < udfl_lim:
+            return _pred_underflow(M, E, 0, rounding_mode, en_daz_ftz)
+
+        n_int = int(z_dec.to_integral_value(rounding=ROUND_FLOOR))
+        r_dec = z_dec - Decimal(n_int)
+        g_val = (r_dec * ln2).exp()
+        return _pack_factored_decimal(
+            M, E, 0, g_val, n_int, rounding_mode, en_daz_ftz
+        )
+
+
+def _eval_sfu_silu(
+    x: FloatingPoint,
+    rounding_mode: FloatingPointRoundingMode,
+    en_daz_ftz: bool,
+) -> SfuPrediction:
+    """Evaluate exact high-precision reference for SiLU(x) = x / (1 + e^-x)."""
+    M, E = x.M, x.E
+    sign_x = x.get_sign()
+    _, frac, unbiased_e = _normalize_finite(x)
+
+    with localcontext() as ctx:
+        ctx.prec = max(SFU_REF_DEC_PREC, 80)
+        x_mantissa = Decimal(1) + Decimal(frac) / Decimal(1 << M)
+        sat_exp_bound = max(
+            abs(x.MAXIMUM_EXP) + 4,
+            abs(x.MINIMUM_SUBNORMALIZED_EXP) + 4,
+            M + 8,
+        ).bit_length() + 2
+
+        if unbiased_e >= sat_exp_bound:
+            if sign_x == 0:
+                g_val = x_mantissa * (Decimal(1) - Decimal("1e-35"))
                 return _pack_factored_decimal(
-                    M, E, 0, g_val, n_int, rounding_mode, en_daz_ftz
+                    M, E, 0, g_val, unbiased_e, rounding_mode, en_daz_ftz
                 )
+            return _pred_underflow(M, E, 1, rounding_mode, en_daz_ftz)
 
-            # Factor SQRT, RCP, and RSQRT as 2^e_base * g(f)
-            f_dec = Decimal(frac) / Decimal(1 << M)
-            one_plus_f = Decimal(1) + f_dec
-
-            if op == SfuOp.SQRT:
-                # SQRT: 2^floor(e / 2) * g(f)
-                half_e = unbiased_e >> 1
-                base_e = half_e
-                if unbiased_e & 1:
-                    g_val = (Decimal(2) * one_plus_f).sqrt()
-                else:
-                    g_val = one_plus_f.sqrt()
-            elif op == SfuOp.RCP:
-                # 1 / (2^e * (1 + f)) = 2^(-e - 1) * (2 / (1 + f))
-                g_val = Decimal(2) / one_plus_f
-                base_e = -unbiased_e - 1
-            else:
-                # RSQRT: 2^(-floor(e / 2) - 1) * g(f)
-                half_e = unbiased_e >> 1
-                base_e = -half_e - 1
-                if unbiased_e & 1:
-                    g_val = Decimal(2).sqrt() / one_plus_f.sqrt()
-                else:
-                    g_val = Decimal(2) / one_plus_f.sqrt()
-
+        if unbiased_e < -(M + 40):
+            tiny_delta = Decimal("1e-35")
+            denom = Decimal(2) - tiny_delta if sign_x == 0 else Decimal(2) + tiny_delta
             return _pack_factored_decimal(
-                M, E, res_sign, g_val, base_e, rounding_mode, en_daz_ftz
+                M, E, sign_x, x_mantissa / denom, unbiased_e, rounding_mode, en_daz_ftz
             )
+
+        ln2 = Decimal(2).ln()
+        x_abs = x_mantissa * _pow2_decimal(unbiased_e)
+        z_abs = x_abs / ln2
+
+        if sign_x == 0:
+            if z_abs > Decimal(M + 60):
+                g_val = x_mantissa * (Decimal(1) - Decimal("1e-35"))
+                return _pack_factored_decimal(
+                    M, E, 0, g_val, unbiased_e, rounding_mode, en_daz_ftz
+                )
+            denom = Decimal(1) + (-x_abs).exp()
+            return _pack_factored_decimal(
+                M, E, 0, x_mantissa / denom, unbiased_e, rounding_mode, en_daz_ftz
+            )
+
+        if z_abs > Decimal(unbiased_e - x.MINIMUM_SUBNORMALIZED_EXP + 8):
+            return _pred_underflow(M, E, 1, rounding_mode, en_daz_ftz)
+
+        n_int = int(z_abs.to_integral_value(rounding=ROUND_FLOOR))
+        r_dec = z_abs - Decimal(n_int)
+        exp_frac = (r_dec * ln2).exp()
+        denom_scaled = _pow2_decimal(-n_int) + exp_frac
+        return _pack_factored_decimal(
+            M, E, 1, x_mantissa / denom_scaled, unbiased_e - n_int, rounding_mode, en_daz_ftz
+        )
+
+
+def _eval_sfu_sqrt(
+    x: FloatingPoint,
+    rounding_mode: FloatingPointRoundingMode,
+    en_daz_ftz: bool,
+) -> SfuPrediction:
+    """Evaluate exact high-precision reference for sqrt(x)."""
+    M, E = x.M, x.E
+    _, frac, unbiased_e = _normalize_finite(x)
+    if frac == 0 and (unbiased_e & 1) == 0:
+        return _round_pow2_exact(
+            M, E, 0, unbiased_e // 2, rounding_mode, en_daz_ftz
+        )
+
+    with localcontext() as ctx:
+        ctx.prec = SFU_REF_DEC_PREC
+        one_plus_f = Decimal(1) + Decimal(frac) / Decimal(1 << M)
+        base_e = unbiased_e >> 1
+        g_val = (Decimal(2) * one_plus_f).sqrt() if (unbiased_e & 1) else one_plus_f.sqrt()
+        return _pack_factored_decimal(
+            M, E, 0, g_val, base_e, rounding_mode, en_daz_ftz
+        )
+
+
+def _eval_sfu_rcp(
+    x: FloatingPoint,
+    rounding_mode: FloatingPointRoundingMode,
+    en_daz_ftz: bool,
+) -> SfuPrediction:
+    """Evaluate exact high-precision reference for 1 / x."""
+    M, E = x.M, x.E
+    sign_x = x.get_sign()
+    _, frac, unbiased_e = _normalize_finite(x)
+    if frac == 0:
+        return _round_pow2_exact(
+            M, E, sign_x, -unbiased_e, rounding_mode, en_daz_ftz
+        )
+
+    with localcontext() as ctx:
+        ctx.prec = SFU_REF_DEC_PREC
+        one_plus_f = Decimal(1) + Decimal(frac) / Decimal(1 << M)
+        g_val = Decimal(2) / one_plus_f
+        return _pack_factored_decimal(
+            M, E, sign_x, g_val, -unbiased_e - 1, rounding_mode, en_daz_ftz
+        )
+
+
+def _eval_sfu_rsqrt(
+    x: FloatingPoint,
+    rounding_mode: FloatingPointRoundingMode,
+    en_daz_ftz: bool,
+) -> SfuPrediction:
+    """Evaluate exact high-precision reference for 1 / sqrt(x)."""
+    M, E = x.M, x.E
+    _, frac, unbiased_e = _normalize_finite(x)
+    if frac == 0 and (unbiased_e & 1) == 0:
+        return _round_pow2_exact(
+            M, E, 0, -(unbiased_e // 2), rounding_mode, en_daz_ftz
+        )
+
+    with localcontext() as ctx:
+        ctx.prec = SFU_REF_DEC_PREC
+        one_plus_f = Decimal(1) + Decimal(frac) / Decimal(1 << M)
+        base_e = -(unbiased_e >> 1) - 1
+        g_val = (
+            Decimal(2).sqrt() / one_plus_f.sqrt()
+            if (unbiased_e & 1)
+            else Decimal(2) / one_plus_f.sqrt()
+        )
+        return _pack_factored_decimal(
+            M, E, 0, g_val, base_e, rounding_mode, en_daz_ftz
+        )
 
 
 def _pow2_decimal(exp_val: int) -> Decimal:

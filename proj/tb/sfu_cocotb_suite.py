@@ -57,7 +57,7 @@ _EXT_LUT_CACHE: dict[tuple[str, int, int, int, int], list[int]] = {}
 
 @dataclass(frozen=True)
 class VariantTestSpec:
-    """Variant-specific testbench description for an HSF4-family core."""
+    """Testbench specification for an HSF4-family core."""
 
     name: str
     lut_preset: str
@@ -326,8 +326,8 @@ def directed_vectors(fmt: Format, spec: VariantTestSpec):
                     val = (b_exp << fmt.mant_bits) | (shifted & max_subnormal)
                     magnitudes.update((max(0, val - 1), val, min(max_finite, val + 1)))
 
-        # Targeted natural-exp boundaries: multiples of ln(2) & ovfl/udfl edges
-        if SfuOp.EXP in spec.supported_ops:
+        # Targeted natural-exp and SiLU boundaries: multiples of ln(2), SiLU minimum, ovfl/udfl edges
+        if SfuOp.EXP in spec.supported_ops or SfuOp.SILU in spec.supported_ops:
             with localcontext() as ctx:
                 ctx.prec = 40
                 ln2 = Decimal(2).ln()
@@ -348,6 +348,16 @@ def directed_vectors(fmt: Format, spec: VariantTestSpec):
                         magnitudes.update(
                             (max(0, enc - 1), enc, min(max_finite, enc + 1))
                         )
+                if SfuOp.SILU in spec.supported_ops:
+                    for real_val in (
+                        Decimal("1.2784645427610738"),
+                        Decimal("2.39935728051547"),
+                    ):
+                        enc = fmt.encode_positive_real(real_val)
+                        if enc is not None:
+                            magnitudes.update(
+                                (max(0, enc - 1), enc, min(max_finite, enc + 1))
+                            )
 
     signed = sorted(magnitudes | {val | fmt.sign_bit for val in magnitudes})
     for val, opcode in product(signed, spec.supported_ops):
@@ -374,7 +384,7 @@ def random_finite_vectors(fmt: Format, spec: VariantTestSpec, rng, count: int):
             exp_val = rng.randint(0, max_exp)
         elif bucket == 1:
             exp_val = rng.choice(edges)
-        elif bucket == 2 and opcode in (SfuOp.EXP2, SfuOp.EXP):
+        elif bucket == 2 and opcode in (SfuOp.EXP2, SfuOp.EXP, SfuOp.SILU):
             exp_val = rng.randint(exp_win_lo, exp_win_hi)
         elif bucket == 2 and opcode == SfuOp.RCP:
             # Bias toward large exponents that generate subnormal reciprocals

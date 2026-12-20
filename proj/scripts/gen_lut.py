@@ -11,14 +11,16 @@
 # AUTHOR:    Onodera Tsusaki
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
-# RELEASE VERSION: 0.2
-# VERSION DESCRIPTION: Supported custom curve, function and generation presets
+# RELEASE VERSION: 0.3
+# VERSION DESCRIPTION: Add custom overrides and direct LUT mode
 #-------------------------------------------------------------------------
 # RELEASES:
 # VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 # 0.1        O. Tsusaki    2026/12/16    First Edition
 # 0.2        O. Tsusaki    2026/12/19    Supported custom curve, function and
 #                                        generation presets.
+# 0.3        O. Tsusaki    2026/12/19    Added DIRECT LUT mode, tier width
+#                                        overrides, and custom parameter prefix.
 #-------------------------------------------------------------------------
 # PURPOSE: Script to generate Minimax (Remez) LUT coefficients and evaluate
 #          bit-accurate fixed-point ULP error. 
@@ -178,7 +180,7 @@ def compute_lut_geometry(
 
     if not (1 <= eff_k <= 12):
         raise ValueError(f"depth_exp2 must be in [1, 12], got {eff_k}")
-    if eff_poly not in (PolyType.LINEAR, PolyType.QUADRATIC):
+    if eff_poly not in (PolyType.LINEAR, PolyType.QUADRATIC, PolyType.DIRECT):
         raise ValueError(f"Unsupported poly_type: {eff_poly}")
     if eff_guard < MIN_GUARD_BITS:
         raise ValueError(
@@ -189,10 +191,21 @@ def compute_lut_geometry(
     total_entries = sum(region.entry_count for region in regions)
     addr_width = max((total_entries - 1).bit_length(), 1)
 
-    frac_width = mantissa_width + eff_guard
+    use_tier_override = (
+        (depth_exp2 in (0, tier.depth_exp2)) and (guard_bits == tier.guard_bits)
+    )
+    frac_width = (
+        tier.frac_width
+        if (use_tier_override and tier.frac_width is not None)
+        else mantissa_width + eff_guard
+    )
 
     # Cap delta width at 18 bits when G == 4
-    if guard_bits == DEFAULT_GUARD_BITS and (frac_width - eff_k) > 18:
+    if eff_poly == PolyType.DIRECT:
+        delta_width = 0
+    elif use_tier_override and tier.delta_width is not None:
+        delta_width = tier.delta_width
+    elif guard_bits == DEFAULT_GUARD_BITS and (frac_width - eff_k) > 18:
         delta_width = 18
     else:
         delta_width = max(frac_width - eff_k - 1, 2)
@@ -210,8 +223,16 @@ def compute_lut_geometry(
     )
 
     c0_width = frac_width
-    c1_frac_width = max(frac_width - eff_k - 1, 1)
-    c1_width = c1_frac_width + 3  # Signed Q3.F1 in [-4, 4) (pre-scaled for half-depth curves)
+    if eff_poly == PolyType.DIRECT:
+        c1_frac_width = 0
+        c1_width = 0
+    else:
+        c1_frac_width = (
+            tier.c1_frac_width
+            if (use_tier_override and tier.c1_frac_width is not None)
+            else max(frac_width - eff_k - 1, 1)
+        )
+        c1_width = c1_frac_width + (tier.c1_int_bits if use_tier_override else 3)
 
     if eff_poly == PolyType.QUADRATIC:
         c2_frac_width = max(frac_width - 2 * eff_k - 2, 1)
@@ -394,10 +415,13 @@ def round_shift_right_signed(value: int, shift: int) -> int:
 
 
 def pack_entry(geom: LutGeometry, c0_u: int, c1_s: int, c2_s: int) -> int:
-    """Pack {c0, c1[, c2]} from MSB to LSB matching RTL unpack order."""
+    """Pack {c0[, c1[, c2]]} from MSB to LSB matching RTL unpack order."""
     c0_mask = (1 << geom.c0_width) - 1
-    c1_mask = (1 << geom.c1_width) - 1
     c0_bits = c0_u & c0_mask
+    if geom.poly_type == PolyType.DIRECT:
+        return c0_bits
+
+    c1_mask = (1 << geom.c1_width) - 1
     c1_bits = c1_s & c1_mask
 
     if geom.poly_type == PolyType.QUADRATIC:
@@ -414,6 +438,9 @@ def pack_entry(geom: LutGeometry, c0_u: int, c1_s: int, c2_s: int) -> int:
 
 def unpack_entry(geom: LutGeometry, packed: int) -> tuple[int, int, int]:
     """Unpack {c0_u, c1_s, c2_s} from packed ROM word."""
+    if geom.poly_type == PolyType.DIRECT:
+        return packed & ((1 << geom.c0_width) - 1), 0, 0
+
     if geom.poly_type == PolyType.QUADRATIC:
         c2_raw = packed & ((1 << geom.c2_width) - 1)
         c2_sign = 1 << (geom.c2_width - 1)
@@ -440,6 +467,9 @@ def eval_hw_poly_fixed(
     delta_lsb: int = 0,
 ) -> int:
     """Fixed-point polynomial evaluation model matching RTL Stage II-IV."""
+    if geom.poly_type == PolyType.DIRECT:
+        return (1 << geom.frac_width) + c0_u
+
     half_d = 1 << (geom.delta_width - 1)
     delta_s = delta_raw - half_d
 
@@ -477,7 +507,15 @@ def _curve_residual_spec(
     k_eff: int,
 ) -> tuple[tuple[int, ...], tuple[Decimal, ...]]:
     """Return active delta_lsb values and worst-case sub-LSB u tails for a curve."""
-    u_src_bits = geom.frac_width if curve.continuous_u else geom.mantissa_width
+    if geom.poly_type == PolyType.DIRECT:
+        return (0,), (DEC_ZERO, DEC_ONE / Decimal(1 << k_eff))
+
+    has_custom_frac_width = geom.frac_width != (geom.mantissa_width + geom.guard_bits)
+    u_src_bits = (
+        geom.frac_width
+        if (curve.continuous_u or has_custom_frac_width)
+        else geom.mantissa_width
+    )
     has_lsb = (k_eff + geom.delta_width) < u_src_bits
     lsb_vals: tuple[int, ...] = (0, 1) if has_lsb else (0,)
     eff_bits = k_eff + geom.delta_width + int(has_lsb)
@@ -541,12 +579,25 @@ def _polish_segment_coeffs(
     if not ref_vals:
         return c0_u, c1_s, c2_s
 
+    max_valid_hw = (2 << geom.frac_width) - 1
+    enforce_upper_bound = (
+        geom.profile.tier_prefix == "GS_" and geom.poly_type == PolyType.LINEAR
+    )
+
     best_c0 = c0_u
     best_err = Decimal("1e99")
     for cand_offset in range(-8, 9):
         cand_c0 = c0_u + cand_offset
         if not (0 <= cand_c0 <= c0_max):
             continue
+
+        if enforce_upper_bound:
+            hi_hw = max(
+                eval_hw_poly_fixed(geom, cand_c0, c1_s, c2_s, 0, 0),
+                eval_hw_poly_fixed(geom, cand_c0, c1_s, c2_s, delta_count - 1, 0),
+            )
+            if hi_hw > max_valid_hw:
+                continue
 
         peak_err = DEC_ZERO
         for d_raw, d_lsb, ref_scaled in ref_vals:
@@ -571,8 +622,8 @@ def generate_lut_table(geom: LutGeometry) -> list[QuantizedEntry]:
     scale_c2 = Decimal(1 << geom.c2_frac_width)
 
     c0_max = (1 << geom.c0_width) - 1
-    c1_min = -(1 << (geom.c1_width - 1))
-    c1_max = (1 << (geom.c1_width - 1)) - 1
+    c1_min = -(1 << (geom.c1_width - 1)) if geom.c1_width > 0 else 0
+    c1_max = (1 << (geom.c1_width - 1)) - 1 if geom.c1_width > 0 else 0
     c2_min = -(1 << (geom.c2_width - 1)) if geom.c2_width > 0 else 0
     c2_max = (1 << (geom.c2_width - 1)) - 1 if geom.c2_width > 0 else 0
 
@@ -593,7 +644,11 @@ def generate_lut_table(geom: LutGeometry) -> list[QuantizedEntry]:
             seg_lo = region.u_start + Decimal(seg) * h_dec
             seg_hi = seg_lo + h_dec
 
-            if geom.poly_type == PolyType.LINEAR:
+            if geom.poly_type == PolyType.DIRECT:
+                c0_dec = Decimal("0.5") * (curve.eval(seg_lo) + curve.eval(seg_hi))
+                c1_dec = DEC_ZERO
+                c2_dec = DEC_ZERO
+            elif geom.poly_type == PolyType.LINEAR:
                 c0_dec, c1_dec = fit_minimax_linear(curve, seg_lo, seg_hi)
                 c2_dec = DEC_ZERO
             else:
@@ -601,11 +656,15 @@ def generate_lut_table(geom: LutGeometry) -> list[QuantizedEntry]:
                     curve, seg_lo, seg_hi
                 )
 
-            if half_tail > DEC_ZERO:
+            if half_tail > DEC_ZERO and geom.poly_type != PolyType.DIRECT:
                 c0_dec += half_tail * c1_dec
 
             c0_u = round_nearest_int((c0_dec - DEC_ONE) * scale_c0)
-            c1_s = round_nearest_int(c1_dec * c1_mult * scale_c1)
+            c1_s = (
+                round_nearest_int(c1_dec * c1_mult * scale_c1)
+                if geom.c1_width > 0
+                else 0
+            )
             c2_s = (
                 round_nearest_int(c2_dec * c2_mult * scale_c2)
                 if geom.poly_type == PolyType.QUADRATIC
@@ -655,17 +714,21 @@ def truncate_tier_table(
     c2_shift = src_geom.c2_frac_width - dst_geom.c2_frac_width
 
     c0_max = (1 << dst_geom.c0_width) - 1
-    c1_min = -(1 << (dst_geom.c1_width - 1))
-    c1_max = (1 << (dst_geom.c1_width - 1)) - 1
+    c1_min = -(1 << (dst_geom.c1_width - 1)) if dst_geom.c1_width > 0 else 0
+    c1_max = (1 << (dst_geom.c1_width - 1)) - 1 if dst_geom.c1_width > 0 else 0
     c2_min = -(1 << (dst_geom.c2_width - 1)) if dst_geom.c2_width > 0 else 0
     c2_max = (1 << (dst_geom.c2_width - 1)) - 1 if dst_geom.c2_width > 0 else 0
 
     truncated: list[QuantizedEntry] = []
     for entry in src_entries:
         c0_u = min(c0_max, round_shift_right_unsigned(entry.c0_u, c0_shift))
-        c1_s = max(
-            c1_min,
-            min(c1_max, round_shift_right_signed(entry.c1_s, c1_shift)),
+        c1_s = (
+            max(
+                c1_min,
+                min(c1_max, round_shift_right_signed(entry.c1_s, c1_shift)),
+            )
+            if dst_geom.c1_width > 0
+            else 0
         )
         c2_s = (
             max(
@@ -720,7 +783,8 @@ def evaluate_lut_errors(
     samples_per_segment: int = 32,
 ) -> list[CurveErrorStats]:
     """Run ULP error evaluation across all active curves in geom."""
-    mant_scale = Decimal(1 << geom.mantissa_width)
+    effective_mantissa_width = geom.frac_width - geom.guard_bits
+    mant_scale = Decimal(1 << effective_mantissa_width)
     delta_count = 1 << geom.delta_width
 
     active_curves: list[str] = []
@@ -866,7 +930,7 @@ def format_report(
 ) -> str:
     """Format geometry and ULP error summary."""
     total_kbit = (geom.total_entries * geom.data_width) / 1024.0
-    poly_name = "QUADRATIC" if geom.poly_type == PolyType.QUADRATIC else "LINEAR"
+    poly_name = geom.poly_type.name
     num_curves = len(stats)
     header = (
         f"  {'Curve':<12s}  {'Pre-ULP':>7s}  {'RNE-ULP':>7s}  "
@@ -1090,7 +1154,7 @@ def export_builtin_sv_pkg(
         hex_digits = (geom.data_width + 3) // 4
         worst_pre = max(s.max_pre_round_ulp for s in stats)
         worst_rne = max(s.max_rne_ulp for s in stats)
-        prefix = tier.name
+        prefix = f"{active_profile.tier_prefix}{tier.name}"
 
         body_lines.extend(
             [
@@ -1284,6 +1348,7 @@ def parse_poly_type(raw: str) -> PolyType:
         "auto": PolyType.AUTO,
         "linear": PolyType.LINEAR,
         "quadratic": PolyType.QUADRATIC,
+        "direct": PolyType.DIRECT,
     }
     key = raw.strip().lower()
     if key not in mapping:

@@ -12,7 +12,7 @@
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
 # RELEASE VERSION: 0.1
-# VERSION DESCRIPTION: Initial verison
+# VERSION DESCRIPTION: Initial version
 #-------------------------------------------------------------------------
 # RELEASES:
 # VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
@@ -63,6 +63,7 @@ class PolyType(IntEnum):
     AUTO = 0
     LINEAR = 1
     QUADRATIC = 2
+    DIRECT = 3
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,10 @@ class TierSpec:
     depth_exp2: int
     poly_type: PolyType
     guard_bits: int = DEFAULT_GUARD_BITS
+    frac_width: int | None = None      # Override internal fractional width W_F (default: M + G)
+    delta_width: int | None = None     # Override centered residual width (default: derived from W_F and k)
+    c1_frac_width: int | None = None   # Override c1 fractional width F1 (default: max(W_F - k - 1, 1))
+    c1_int_bits: int = 3               # Signed integer bits of c1 including sign (3: Q3.F1, 2: Q2.F1)
 
 
 # Default 3-tier schedules:
@@ -313,6 +318,7 @@ class LutProfile:
     rtl_top: str = "hsf4_fpsfu_pipe"
     default_ext_module: str = "hsf4_ext_lut_rom"
     fixed_region_builder: Callable[[int], tuple[LutRegion, ...]] | None = None
+    tier_prefix: str = ""
 
     @property
     def curves(self) -> tuple[str, ...]:
@@ -961,6 +967,74 @@ def _register_builtins() -> None:
             rtl_top="hsf4r_fprcp_pipe",
             default_ext_module="hsf4r_ext_lut_rom",
             fixed_region_builder=build_hsf4r_fixed_regions,
+        )
+    )
+
+    # HSF4ES: fused exp / SiLU
+    register_preset(
+        LutProfile(
+            name="hsf4es",
+            funcs=("exp",),
+            description="HSF4ES fused exp(x)/SiLU(x) unit (single 2^u curve, k=4/6/7)",
+            tiers=STEEP_BUILTIN_TIERS,
+            layout="packed",
+            pkg_name="hsf4es_lut_tables_pkg",
+            rtl_top="hsf4es_fpexpsilu_pipe",
+            default_ext_module="hsf4es_ext_lut_rom",
+            fixed_region_builder=None,
+        )
+    )
+
+    # HSF4ES Goldschmidt reciprocal seed LUT
+    register_preset(
+        LutProfile(
+            name="hsf4es_gs",
+            funcs=("rcp",),
+            description="HSF4ES Goldschmidt reciprocal seed LUT (2/(1+u), k=6/5/6)",
+            tiers=(
+                TierSpec(
+                    tier_id=0,
+                    name="TIER0",
+                    min_mantissa=1,
+                    max_mantissa=4,
+                    depth_exp2=6,
+                    poly_type=PolyType.DIRECT,
+                    frac_width=7,
+                    delta_width=0,
+                    c1_frac_width=0,
+                    c1_int_bits=0,
+                ),
+                TierSpec(
+                    tier_id=1,
+                    name="TIER1",
+                    min_mantissa=5,
+                    max_mantissa=7,
+                    depth_exp2=5,
+                    poly_type=PolyType.LINEAR,
+                    frac_width=11,
+                    delta_width=7,
+                    c1_frac_width=6,
+                    c1_int_bits=2,
+                ),
+                TierSpec(
+                    tier_id=2,
+                    name="TIER2",
+                    min_mantissa=8,
+                    max_mantissa=23,
+                    depth_exp2=6,
+                    poly_type=PolyType.LINEAR,
+                    frac_width=15,
+                    delta_width=10,
+                    c1_frac_width=9,
+                    c1_int_bits=2,
+                ),
+            ),
+            layout="packed",
+            pkg_name="hsf4es_gs_lut_tables_pkg",
+            rtl_top="hsf4es_gs_seed",
+            default_ext_module="hsf4es_gs_ext_lut_rom",
+            fixed_region_builder=None,
+            tier_prefix="GS_",
         )
     )
 
