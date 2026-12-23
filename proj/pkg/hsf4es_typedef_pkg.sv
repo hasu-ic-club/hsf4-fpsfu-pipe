@@ -11,12 +11,14 @@
 // AUTHOR:    Onodera Tsusaki
 // EMAIL:     apertureelectronic@outlook.com
 //-------------------------------------------------------------------------
-// RELEASE VERSION: 0.1
-// VERSION DESCRIPTION: First Edition
+// RELEASE VERSION: 0.2
+// VERSION DESCRIPTION: Merge mutually exclusive datapaths
 //-------------------------------------------------------------------------
 // RELEASES:
 // VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 // 0.1        O. Tsusaki    2026/12/19    First Edition
+// 0.2        O. Tsusaki    2026/12/23    Merge mutually exclusive datapaths
+//                                        to reduce pipeline registers
 //-------------------------------------------------------------------------
 // PURPOSE: Type definitions, LUT geometry, log2(e) scaling, and
 //          Goldschmidt datapath helpers for HSF4ES.
@@ -110,8 +112,7 @@ package hsf4es_typedef_pkg;
         logic fast_ovfl;
         logic fast_udfl;
         logic is_silu;
-        logic pass_x;
-        logic denom_exact_one;
+        logic rcp_exact_one;
     } es_gs_flags_s;
 
     // Effective exp2 LUT index width
@@ -251,6 +252,29 @@ package hsf4es_typedef_pkg;
         end
         return res;
     endfunction : hsf4es_clog2
+
+    // Signed unbiased input operand exponent width
+    function automatic int hsf4es_x_exp_width(
+            input int    exponent_width,
+            input int    mantissa_width,
+            input bool_e en_daz_mode
+        );
+        int min_mag;
+        int neg_w;
+        int min_w;
+        min_w = (exponent_width >= 2) ? exponent_width : 2;
+        if (en_daz_mode == BOOL_TRUE) begin
+            return min_w;
+        end
+        else if (exponent_width > hsf4es_clog2(mantissa_width)) begin
+            return exponent_width + 1;
+        end
+        else begin
+            min_mag = (1 << (exponent_width - 1)) + mantissa_width - 2;
+            neg_w   = (min_mag > 0) ? (hsf4es_clog2(min_mag) + 1) : 2;
+            return (neg_w > min_w) ? neg_w : min_w;
+        end
+    endfunction : hsf4es_x_exp_width
 
     // Integer magnitude width covering non-saturating exp(x) exponents
     function automatic int hsf4es_int_mag_width(

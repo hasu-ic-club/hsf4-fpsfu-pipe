@@ -1,5 +1,10 @@
 # Changes of HSF4-FPSFU-PIPE
 
+## HSF4ES v0.2 - Datapath Bypass Optimization
+- Merged mutually exclusive `exp` and `SiLU` datapaths across Stages V–IX to eliminate redundant inter-stage bypass channels.
+- Folded exact power-of-2 denominator bypasses (`pass_x` and `denom_exact_one`) into `rcp_exact_one` (`rcp_seed = 1.0`), removing `x_mant` and `x_exp` pass-through registers after Stage VII and simplifying the Stage IX output mux.
+- Trimmed redundant operand and bypass bit widths (`x_mant` hidden bit, `x_exp` signed range, and early sticky folding for `exp(x)` fraction bypass), reducing flip-flop count by ~16%–19% on 16nm ASIC and ~14%–26% on FPGA.
+
 ## Variants HSF4R, HSF4E, HSF4ES released
 We have released variants of HSF4 series SFU: `HSF4R`, `HSF4E` and `HSF4ES`.
 

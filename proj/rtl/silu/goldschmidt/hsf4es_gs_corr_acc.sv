@@ -11,12 +11,14 @@
 // AUTHOR:    Onodera Tsusaki
 // EMAIL:     apertureelectronic@outlook.com
 //-------------------------------------------------------------------------
-// RELEASE VERSION: 0.1
-// VERSION DESCRIPTION: First Edition
+// RELEASE VERSION: 0.2
+// VERSION DESCRIPTION: Merge mutually exclusive datapaths
 //-------------------------------------------------------------------------
 // RELEASES:
 // VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 // 0.1        O. Tsusaki    2026/12/20    First Edition
+// 0.2        O. Tsusaki    2026/12/23    Merge mutually exclusive datapaths
+//                                        to reduce pipeline registers
 //-------------------------------------------------------------------------
 // PURPOSE: Goldschmidt correction accumulation, result merge, and GRS
 //          packing unit of HSF4ES.
@@ -49,29 +51,28 @@ import hsf4es_typedef_pkg::*;
     parameter int    MANTISSA_WIDTH = 23,
     parameter bool_e EN_FTZ_MODE    = BOOL_FALSE,
     parameter int    LUT_GUARD_BITS = HSF4_DEFAULT_GUARD_BITS,
-    `LP_MODULE int POLY_FRAC_W      = hsf4_calc_lut_frac_width(MANTISSA_WIDTH,
+    `LP_MODULE int POLY_FRAC_W       = hsf4_calc_lut_frac_width(MANTISSA_WIDTH,
                      LUT_GUARD_BITS
     ),
-    `LP_MODULE int GS_NUM_W         = POLY_FRAC_W + 2,
-    `LP_MODULE int CORR_TERM_W      = hsf4es_gs_corr_term_width(MANTISSA_WIDTH,
+    `LP_MODULE int EXP_BYPASS_FRAC_W = MANTISSA_WIDTH + 2,
+    `LP_MODULE int GS_NUM_W          = POLY_FRAC_W + 2,
+    `LP_MODULE int CORR_TERM_W       = hsf4es_gs_corr_term_width(MANTISSA_WIDTH,
                      LUT_GUARD_BITS
     ),
-    `LP_MODULE int EXP_BASE_W       = max(EXPONENT_WIDTH, $clog2(MANTISSA_WIDTH + 4)),
-    `LP_MODULE int OUT_EXP_W        = EXP_BASE_W + 2,
-    `LP_MODULE int EXP_SUM_W        = OUT_EXP_W + 1,
-    `LP_MODULE int SFT_DATA_W       = MANTISSA_WIDTH + 4,
-    `LP_MODULE int SFT_AMT_W        = $clog2(SFT_DATA_W + 1)
+    `LP_MODULE int EXP_BASE_W        = max(EXPONENT_WIDTH, $clog2(MANTISSA_WIDTH + 4)),
+    `LP_MODULE int OUT_EXP_W         = EXP_BASE_W + 2,
+    `LP_MODULE int EXP_SUM_W         = OUT_EXP_W + 1,
+    `LP_MODULE int SFT_DATA_W        = MANTISSA_WIDTH + 4,
+    `LP_MODULE int SFT_AMT_W         = $clog2(SFT_DATA_W + 1)
 )
 (
     // Input from gs_corr_mul
-    input  logic        [GS_NUM_W - 1:0]       gs_num_in,
-    input  logic signed [CORR_TERM_W - 1:0]    corr_term_in,
-    input  logic signed [EXP_SUM_W - 1:0]      silu_exp_in,
-    input  logic        [MANTISSA_WIDTH:0]     x_mant_in,
-    input  logic signed [OUT_EXP_W - 1:0]      x_exp_in,
-    input  logic        [POLY_FRAC_W - 1:0]    exp_norm_frac_in,
-    input  logic signed [EXP_SUM_W - 1:0]      exp_adj_in,
-    input  es_gs_flags_s                       flags_in,
+    input  logic        [GS_NUM_W - 1:0]          gs_num_in,
+    input  logic signed [CORR_TERM_W - 1:0]       corr_term_in,
+    // Unbiased result exponent: SiLU(x) exponent or exp(x) exponent
+    input  logic signed [EXP_SUM_W - 1:0]         result_exp_in,
+    input  logic        [EXP_BYPASS_FRAC_W - 1:0] exp_norm_frac_in,
+    input  es_gs_flags_s                          flags_in,
 
     // S1 output
     output logic        [POLY_FRAC_W - 1:0]    s1_norm_frac_out,
@@ -98,11 +99,8 @@ hsf4es_gs_corr_acc_s1 #(
 gs_corr_acc_s1_inst (
     .gs_num_in       (gs_num_in       ),
     .corr_term_in    (corr_term_in    ),
-    .silu_exp_in     (silu_exp_in     ),
-    .x_mant_in       (x_mant_in       ),
-    .x_exp_in        (x_exp_in        ),
+    .result_exp_in   (result_exp_in   ),
     .exp_norm_frac_in(exp_norm_frac_in),
-    .exp_adj_in      (exp_adj_in      ),
     .flags_in        (flags_in        ),
     .norm_frac_out   (s1_norm_frac_out),
     .exp_adj_out     (s1_exp_adj_out  ),

@@ -4,7 +4,7 @@ CAPI=2:
 # Solderpad Hardware License, Version 2.1, see LICENSE.SHL-2.1 for details.
 # SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
 
-name: hasunosora:arith:fpexpsilu_pipe:0.1
+name: hasunosora:arith:fpexpsilu_pipe:0.2
 description: Pipelined Parameterized Precision Floating Point exp(x) / SiLU(x) Unit (HSF4ES)
 
 filesets:

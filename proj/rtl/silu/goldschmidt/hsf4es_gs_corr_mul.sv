@@ -11,12 +11,14 @@
 // AUTHOR:    Onodera Tsusaki
 // EMAIL:     apertureelectronic@outlook.com
 //-------------------------------------------------------------------------
-// RELEASE VERSION: 0.1
-// VERSION DESCRIPTION: First Edition
+// RELEASE VERSION: 0.2
+// VERSION DESCRIPTION: Merge mutually exclusive datapaths
 //-------------------------------------------------------------------------
 // RELEASES:
 // VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 // 0.1        O. Tsusaki    2026/12/20    First Edition
+// 0.2        O. Tsusaki    2026/12/23    Merge mutually exclusive datapaths
+//                                        to reduce pipeline registers
 //-------------------------------------------------------------------------
 // PURPOSE: Goldschmidt correction multiplication unit of HSF4ES.
 //-------------------------------------------------------------------------
@@ -45,38 +47,41 @@ import hsf4es_typedef_pkg::*;
     parameter int EXPONENT_WIDTH = 8,
     parameter int MANTISSA_WIDTH = 23,
     parameter int LUT_GUARD_BITS = HSF4_DEFAULT_GUARD_BITS,
-    `LP_MODULE int POLY_FRAC_W   = hsf4_calc_lut_frac_width(MANTISSA_WIDTH,
+    `LP_MODULE int POLY_FRAC_W       = hsf4_calc_lut_frac_width(MANTISSA_WIDTH,
                   LUT_GUARD_BITS
     ),
-    `LP_MODULE int GS_NUM_W      = POLY_FRAC_W + 2,
-    `LP_MODULE int GS_EPS_W      = hsf4es_gs_eps_width(MANTISSA_WIDTH,
+    `LP_MODULE int EXP_BYPASS_FRAC_W = MANTISSA_WIDTH + 2,
+    `LP_MODULE int GS_NUM_W          = POLY_FRAC_W + 2,
+    `LP_MODULE int GS_EPS_W          = hsf4es_gs_eps_width(MANTISSA_WIDTH,
                   LUT_GUARD_BITS
     ),
-    `LP_MODULE int CORR_TERM_W   = hsf4es_gs_corr_term_width(MANTISSA_WIDTH,
+    `LP_MODULE int CORR_TERM_W       = hsf4es_gs_corr_term_width(MANTISSA_WIDTH,
                   LUT_GUARD_BITS
     ),
-    `LP_MODULE int EXP_BASE_W    = max(EXPONENT_WIDTH, $clog2(MANTISSA_WIDTH + 4)),
-    `LP_MODULE int OUT_EXP_W     = EXP_BASE_W + 2,
-    `LP_MODULE int EXP_SUM_W     = OUT_EXP_W + 1
+    `LP_MODULE int EXP_BASE_W        = max(EXPONENT_WIDTH, $clog2(MANTISSA_WIDTH + 4)),
+    `LP_MODULE int OUT_EXP_W         = EXP_BASE_W + 2,
+    `LP_MODULE int EXP_SUM_W         = OUT_EXP_W + 1
 )
 (
-    input  logic        [GS_NUM_W - 1:0]    gs_num_in,
-    input  logic signed [GS_EPS_W - 1:0]    gs_eps_in,
-    input  logic signed [EXP_SUM_W - 1:0]   silu_exp_in,
-    input  logic        [POLY_FRAC_W - 1:0] exp_norm_frac_in,
-    input  logic signed [EXP_SUM_W - 1:0]   exp_adj_in,
-    input  logic        [MANTISSA_WIDTH:0]  x_mant_in,
-    input  logic signed [OUT_EXP_W - 1:0]   x_exp_in,
-    input  es_gs_flags_s                    flags_in,
+    // Goldschmidt multiplication inputs
+    input  logic        [GS_NUM_W - 1:0]          gs_num_in,
+    input  logic signed [GS_EPS_W - 1:0]          gs_eps_in,
 
-    output logic        [GS_NUM_W - 1:0]    gs_num_out,
-    output logic signed [CORR_TERM_W - 1:0] corr_term_out,
-    output logic signed [EXP_SUM_W - 1:0]   silu_exp_out,
-    output logic        [POLY_FRAC_W - 1:0] exp_norm_frac_out,
-    output logic signed [EXP_SUM_W - 1:0]   exp_adj_out,
-    output logic        [MANTISSA_WIDTH:0]  x_mant_out,
-    output logic signed [OUT_EXP_W - 1:0]   x_exp_out,
-    output es_gs_flags_s                    flags_out
+    // Unbiased result exponent: SiLU(x) exponent or exp(x) exponent
+    input  logic signed [EXP_SUM_W - 1:0]         result_exp_in,
+
+    // exp(x) mantissa + guard + round bypass and control flags
+    input  logic        [EXP_BYPASS_FRAC_W - 1:0] exp_norm_frac_in,
+    input  es_gs_flags_s                          flags_in,
+
+    // Goldschmidt correction outputs
+    output logic        [GS_NUM_W - 1:0]          gs_num_out,
+    output logic signed [CORR_TERM_W - 1:0]       corr_term_out,
+
+    // Pass-through result exponent, exp(x) bypass, and flags
+    output logic signed [EXP_SUM_W - 1:0]         result_exp_out,
+    output logic        [EXP_BYPASS_FRAC_W - 1:0] exp_norm_frac_out,
+    output es_gs_flags_s                          flags_out
 );
 
 localparam int GS_ITERS = hsf4es_gs_iters(MANTISSA_WIDTH);
@@ -90,16 +95,19 @@ if (GS_ITERS > 0) begin : g_gs_corr_mul_on
     localparam int CORR_PROD_W   = (NUM_HI_W + 1) + GS_EPS_W;
 
     typedef logic        [NUM_HI_W - 1:0]    num_hi_t;
+    typedef logic signed [GS_EPS_W - 1:0]    gs_eps_s_t;
     typedef logic signed [CORR_PROD_W - 1:0] corr_prod_s_t;
 
     num_hi_t      num_hi;
+    gs_eps_s_t    gs_eps_eff_s;
     corr_prod_s_t corr_prod_s;
 
     // For linter
     logic         _unused_corr_prod_lo;
 
     assign num_hi                = gs_num_in[GS_NUM_W - 1 -: NUM_HI_W];
-    assign corr_prod_s           = corr_prod_s_t'(signed'({1'b0, num_hi})) * corr_prod_s_t'(gs_eps_in);
+    assign gs_eps_eff_s          = flags_in.rcp_exact_one ? '0 : gs_eps_in;
+    assign corr_prod_s           = corr_prod_s_t'(signed'({1'b0, num_hi})) * corr_prod_s_t'(gs_eps_eff_s);
     assign corr_term_out         = corr_prod_s[CORR_PROD_W - 1:NUM_HI_FRAC_W];
 
     // For linter
@@ -119,11 +127,8 @@ end : g_gs_corr_mul_off
 // Pass numerator, exponent, bypass signals, and flags
 always_comb begin : pass_data_flags
     gs_num_out        = gs_num_in;
-    silu_exp_out      = silu_exp_in;
+    result_exp_out    = result_exp_in;
     exp_norm_frac_out = exp_norm_frac_in;
-    exp_adj_out       = exp_adj_in;
-    x_mant_out        = x_mant_in;
-    x_exp_out         = x_exp_in;
     flags_out         = flags_in;
 end : pass_data_flags
 

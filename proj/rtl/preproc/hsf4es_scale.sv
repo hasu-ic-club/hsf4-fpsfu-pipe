@@ -11,12 +11,14 @@
 // AUTHOR:    Onodera Tsusaki
 // EMAIL:     apertureelectronic@outlook.com
 //-------------------------------------------------------------------------
-// RELEASE VERSION: 0.1
-// VERSION DESCRIPTION: First Edition
+// RELEASE VERSION: 0.2
+// VERSION DESCRIPTION: Merge mutually exclusive datapaths
 //-------------------------------------------------------------------------
 // RELEASES:
 // VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 // 0.1        O. Tsusaki    2026/12/19    First Edition
+// 0.2        O. Tsusaki    2026/12/23    Merge mutually exclusive datapaths
+//                                        to reduce pipeline registers
 //-------------------------------------------------------------------------
 // PURPOSE: Preprocessing, operand normalization, and log2(e) scaling unit
 //          of HSF4ES pipelined exp(x) / SiLU(x) unit.
@@ -68,7 +70,11 @@ import hsf4es_typedef_pkg::*;
                      LUT_GUARD_BITS
     ),
     `LP_MODULE int EXP_BASE_W     = max(EXPONENT_WIDTH, $clog2(MANTISSA_WIDTH + 4)),
-    `LP_MODULE int OUT_EXP_W      = EXP_BASE_W + 2
+    `LP_MODULE int OUT_EXP_W      = EXP_BASE_W + 2,
+    `LP_MODULE int X_EXP_W        = hsf4es_x_exp_width(EXPONENT_WIDTH,
+                     MANTISSA_WIDTH,
+                     EN_DAZ_MODE
+    )
 )
 (
     input  logic        [OP_WIDTH - 1:0]       op_in,
@@ -78,8 +84,8 @@ import hsf4es_typedef_pkg::*;
     output logic        [SCALE_PP_MID_W - 1:0] scale_pp_mid_out,
     output logic        [SCALE_PP_LO_W - 1:0]  scale_pp_lo_out,
     output logic        [EXP_SFT_AMT_W - 1:0]  rshift_amt_out,
-    output logic        [MANTISSA_WIDTH:0]     x_mant_out,
-    output logic signed [OUT_EXP_W - 1:0]      x_exp_out,
+    output logic        [MANTISSA_WIDTH - 1:0] x_mant_out,
+    output logic signed [X_EXP_W - 1:0]        x_exp_out,
     output es_scale_flags_s                    flags_out
 );
 
@@ -245,6 +251,10 @@ if (EN_DAZ_MODE == BOOL_FALSE) begin : g_prec_scale_and_norm
     fp_ext_mant_t ext_mant_norm;
     lzc_cnt_t     lzc_cnt;
     rexp_t        real_exp_biased;
+    out_exp_t     x_exp_full;
+
+    // For linter
+    logic         _unused_prec_x;
 
     assign exp_is_zero        = (op_eff_fp.exp == '0);
     assign mant_raw           = {~exp_is_zero, op_eff_fp.mantissa};
@@ -283,24 +293,30 @@ if (EN_DAZ_MODE == BOOL_FALSE) begin : g_prec_scale_and_norm
         .real_exp (real_exp_biased)
     );
 
-    assign x_mant_out         = ext_mant_norm;
-    assign x_exp_out          = out_exp_t'(real_exp_biased) - EXP_BIAS_S;
+    assign x_mant_out         = ext_mant_norm[MANTISSA_WIDTH - 1:0];
+    assign x_exp_full         = out_exp_t'(real_exp_biased) - EXP_BIAS_S;
+    assign x_exp_out          = x_exp_full[X_EXP_W - 1:0];
+
+    // For linter
+    assign _unused_prec_x     = &{1'b0, ext_mant_norm[MANTISSA_WIDTH], x_exp_full};
 end : g_prec_scale_and_norm
 else begin : g_daz_scale_and_norm
     // For linter
-    logic     _unused_daz_denorm;
+    logic     _unused_daz;
 
     out_exp_t exp_unsigned_s;
+    out_exp_t x_exp_full;
 
     assign mant_raw           = {1'b1, op_raw_fp.mantissa};
     assign exp_eff            = op_raw_fp.exp;
 
     assign exp_unsigned_s     = signed'({{(OUT_EXP_W - EXPONENT_WIDTH){1'b0}}, op_raw_fp.exp});
-    assign x_mant_out         = {1'b1, op_raw_fp.mantissa};
-    assign x_exp_out          = exp_unsigned_s - EXP_BIAS_S;
+    assign x_mant_out         = op_raw_fp.mantissa;
+    assign x_exp_full         = exp_unsigned_s - EXP_BIAS_S;
+    assign x_exp_out          = x_exp_full[X_EXP_W - 1:0];
 
     // For linter
-    assign _unused_daz_denorm = is_denorm;
+    assign _unused_daz        = &{1'b0, is_denorm, x_exp_full};
 end : g_daz_scale_and_norm
 `GENERATE_END
 

@@ -11,12 +11,14 @@
 // AUTHOR:    Onodera Tsusaki
 // EMAIL:     apertureelectronic@outlook.com
 //-------------------------------------------------------------------------
-// RELEASE VERSION: 0.1
-// VERSION DESCRIPTION: First Edition
+// RELEASE VERSION: 0.2
+// VERSION DESCRIPTION: Merge mutually exclusive datapaths
 //-------------------------------------------------------------------------
 // RELEASES:
 // VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 // 0.1        O. Tsusaki    2026/12/19    First Edition
+// 0.2        O. Tsusaki    2026/12/23    Merge mutually exclusive datapaths
+//                                        to reduce pipeline registers
 //-------------------------------------------------------------------------
 // PURPOSE: Pipelined parameterized floating-point exp(x) / SiLU(x) unit
 //          (FPEXPSILU)
@@ -215,6 +217,10 @@ localparam int             GS_CORR_TERM_W        = hsf4es_gs_corr_term_width(MAN
 localparam int             EXP_BASE_W            = max(EXPONENT_WIDTH, $clog2(MANTISSA_WIDTH + 4));
 localparam int             OUT_EXP_W             = EXP_BASE_W + 2;
 localparam int             EXP_SUM_W             = OUT_EXP_W + 1;
+localparam int             X_EXP_W               = hsf4es_x_exp_width(
+    EXPONENT_WIDTH, MANTISSA_WIDTH, EN_DAZ_FTZ_MODE
+);
+localparam int             EXP_BYPASS_FRAC_W     = MANTISSA_WIDTH + 2;
 
 // Post-processing subnormal shift bus widths
 localparam int             SFT_DATA_W            = MANTISSA_WIDTH + 4;
@@ -239,8 +245,10 @@ typedef logic signed [GS_EPS_W - 1:0]             gs_eps_t;
 typedef logic signed [GS_CORR_TERM_W - 1:0]       gs_corr_term_t;
 
 // Floating point & sideband data types
-typedef logic        [MANTISSA_WIDTH:0]           x_mant_t;
+typedef logic        [MANTISSA_WIDTH - 1:0]       x_mant_t;
+typedef logic signed [X_EXP_W - 1:0]              x_exp_t;
 typedef logic        [POLY_FRAC_W - 1:0]          norm_frac_t;
+typedef logic        [EXP_BYPASS_FRAC_W - 1:0]    exp_bypass_frac_t;
 typedef logic signed [OUT_EXP_W - 1:0]            out_exp_t;
 typedef logic signed [EXP_SUM_W - 1:0]            exp_sum_t;
 typedef logic        [SFT_DATA_W - 1:0]           sft_data_t;
@@ -259,7 +267,7 @@ typedef struct packed
     scale_pp_lo_t    scale_pp_lo;
     exp_sft_amt_t    rshift_amt;
     x_mant_t         x_mant;
-    out_exp_t        x_exp;
+    x_exp_t          x_exp;
     es_scale_flags_s flags;
 } scale_rr_dp_s;
 
@@ -269,7 +277,7 @@ typedef struct packed
     logic          poly_delta_lsb;
     out_exp_t      exp_out;
     x_mant_t       x_mant;
-    out_exp_t      x_exp;
+    x_exp_t        x_exp;
     es_rr_flags_s  flags;
 } rr_lut_dp_s;
 
@@ -282,7 +290,7 @@ typedef struct packed
     poly_delta_sq_t poly_delta_sq;
     out_exp_t       exp_out;
     x_mant_t        x_mant;
-    out_exp_t       x_exp;
+    x_exp_t         x_exp;
     es_lut_flags_s  flags;
 } lut_pmul_dp_s;
 
@@ -293,55 +301,45 @@ typedef struct packed
     poly_term_p2_t  poly_term_p2;
     out_exp_t       exp_out;
     x_mant_t        x_mant;
-    out_exp_t       x_exp;
+    x_exp_t         x_exp;
     es_pmul_flags_s flags;
 } pmul_pacc_dp_s;
 
 typedef struct packed
 {
-    norm_frac_t   denom_frac;
-    exp_sum_t     denom_exp;
-    norm_frac_t   exp_norm_frac;
-    exp_sum_t     exp_adj;
+    norm_frac_t   norm_frac;
+    exp_sum_t     norm_exp;
     x_mant_t      x_mant;
-    out_exp_t     x_exp;
+    x_exp_t       x_exp;
     es_gs_flags_s flags;
 } pacc_denom_seed_dp_s;
 
 typedef struct packed
 {
     gs_rcp_seed_t rcp_seed;
-    norm_frac_t   denom_frac;
-    exp_sum_t     denom_exp;
-    norm_frac_t   exp_norm_frac;
-    exp_sum_t     exp_adj;
+    norm_frac_t   norm_frac;
+    exp_sum_t     norm_exp;
     x_mant_t      x_mant;
-    out_exp_t     x_exp;
+    x_exp_t       x_exp;
     es_gs_flags_s flags;
 } seed_mul_dp_s;
 
 typedef struct packed
 {
-    gs_num_t      gs_num;
-    gs_eps_t      gs_eps;
-    exp_sum_t     silu_exp;
-    norm_frac_t   exp_norm_frac;
-    exp_sum_t     exp_adj;
-    x_mant_t      x_mant;
-    out_exp_t     x_exp;
-    es_gs_flags_s flags;
+    gs_num_t          gs_num;
+    gs_eps_t          gs_eps;
+    exp_sum_t         result_exp;
+    exp_bypass_frac_t exp_norm_frac;
+    es_gs_flags_s     flags;
 } gs_mul_corr_mul_dp_s;
 
 typedef struct packed
 {
-    gs_num_t       gs_num;
-    gs_corr_term_t corr_term;
-    exp_sum_t      silu_exp;
-    norm_frac_t    exp_norm_frac;
-    exp_sum_t      exp_adj;
-    x_mant_t       x_mant;
-    out_exp_t      x_exp;
-    es_gs_flags_s  flags;
+    gs_num_t          gs_num;
+    gs_corr_term_t    corr_term;
+    exp_sum_t         result_exp;
+    exp_bypass_frac_t exp_norm_frac;
+    es_gs_flags_s     flags;
 } gs_corr_mul_acc_dp_s;
 
 typedef struct packed
@@ -460,10 +458,11 @@ scale_rr_pipe_inst (
 
 // Stage II: Range reduction and LUT address generation
 hsf4es_exp_rr #(
-    .EXPONENT_WIDTH(EXPONENT_WIDTH),
-    .MANTISSA_WIDTH(MANTISSA_WIDTH),
-    .LUT_DEPTH_EXP2(LUT_DEPTH_EXP2),
-    .LUT_GUARD_BITS(LUT_GUARD_BITS)
+    .EXPONENT_WIDTH(EXPONENT_WIDTH ),
+    .MANTISSA_WIDTH(MANTISSA_WIDTH ),
+    .EN_DAZ_MODE   (EN_DAZ_FTZ_MODE),
+    .LUT_DEPTH_EXP2(LUT_DEPTH_EXP2 ),
+    .LUT_GUARD_BITS(LUT_GUARD_BITS )
 )
 exp_rr_inst (
     .scale_pp_hi_in    (rr_in.scale_pp_hi    ),
@@ -622,28 +621,27 @@ pmul_pacc_pipe_inst (
 
 // Stage V: Polynomial accumulation and denominator normalization
 hsf4es_pacc_denom #(
-    .EXPONENT_WIDTH(EXPONENT_WIDTH),
-    .MANTISSA_WIDTH(MANTISSA_WIDTH),
-    .LUT_DEPTH_EXP2(LUT_DEPTH_EXP2),
-    .LUT_POLY_TYPE (LUT_POLY_TYPE ),
-    .LUT_GUARD_BITS(LUT_GUARD_BITS)
+    .EXPONENT_WIDTH(EXPONENT_WIDTH ),
+    .MANTISSA_WIDTH(MANTISSA_WIDTH ),
+    .EN_DAZ_MODE   (EN_DAZ_FTZ_MODE),
+    .LUT_DEPTH_EXP2(LUT_DEPTH_EXP2 ),
+    .LUT_POLY_TYPE (LUT_POLY_TYPE  ),
+    .LUT_GUARD_BITS(LUT_GUARD_BITS )
 )
 pacc_denom_inst (
-    .c0_eff_in        (pacc_denom_in.c0_eff        ),
-    .poly_term_p1_in  (pacc_denom_in.poly_term_p1  ),
-    .poly_term_p2_in  (pacc_denom_in.poly_term_p2  ),
-    .exp_in           (pacc_denom_in.exp_out       ),
-    .x_mant_in        (pacc_denom_in.x_mant        ),
-    .x_exp_in         (pacc_denom_in.x_exp         ),
-    .flags_in         (pacc_denom_in.flags         ),
+    .c0_eff_in      (pacc_denom_in.c0_eff      ),
+    .poly_term_p1_in(pacc_denom_in.poly_term_p1),
+    .poly_term_p2_in(pacc_denom_in.poly_term_p2),
+    .exp_in         (pacc_denom_in.exp_out     ),
+    .x_mant_in      (pacc_denom_in.x_mant      ),
+    .x_exp_in       (pacc_denom_in.x_exp       ),
+    .flags_in       (pacc_denom_in.flags       ),
 
-    .exp_norm_frac_out(pacc_denom_out.exp_norm_frac),
-    .exp_adj_out      (pacc_denom_out.exp_adj      ),
-    .denom_frac_out   (pacc_denom_out.denom_frac   ),
-    .denom_exp_out    (pacc_denom_out.denom_exp    ),
-    .x_mant_out       (pacc_denom_out.x_mant       ),
-    .x_exp_out        (pacc_denom_out.x_exp        ),
-    .flags_out        (pacc_denom_out.flags        )
+    .norm_frac_out  (pacc_denom_out.norm_frac  ),
+    .norm_exp_out   (pacc_denom_out.norm_exp   ),
+    .x_mant_out     (pacc_denom_out.x_mant     ),
+    .x_exp_out      (pacc_denom_out.x_exp      ),
+    .flags_out      (pacc_denom_out.flags      )
 );
 
 // Pipeline register between pacc_denom and gs_seed
@@ -659,27 +657,24 @@ pacc_denom_seed_pipe_inst (
 
 // Stage VI: Goldschmidt reciprocal seed approximation
 hsf4es_gs_seed #(
-    .EXPONENT_WIDTH(EXPONENT_WIDTH),
-    .MANTISSA_WIDTH(MANTISSA_WIDTH),
-    .LUT_GUARD_BITS(LUT_GUARD_BITS)
+    .EXPONENT_WIDTH(EXPONENT_WIDTH ),
+    .MANTISSA_WIDTH(MANTISSA_WIDTH ),
+    .EN_DAZ_MODE   (EN_DAZ_FTZ_MODE),
+    .LUT_GUARD_BITS(LUT_GUARD_BITS )
 )
 gs_seed_inst (
-    .denom_frac_in    (gs_seed_in.denom_frac    ),
-    .denom_exp_in     (gs_seed_in.denom_exp     ),
-    .exp_norm_frac_in (gs_seed_in.exp_norm_frac ),
-    .exp_adj_in       (gs_seed_in.exp_adj       ),
-    .x_mant_in        (gs_seed_in.x_mant        ),
-    .x_exp_in         (gs_seed_in.x_exp         ),
-    .flags_in         (gs_seed_in.flags         ),
+    .norm_frac_in (gs_seed_in.norm_frac ),
+    .norm_exp_in  (gs_seed_in.norm_exp  ),
+    .x_mant_in    (gs_seed_in.x_mant    ),
+    .x_exp_in     (gs_seed_in.x_exp     ),
+    .flags_in     (gs_seed_in.flags     ),
 
-    .rcp_seed_out     (gs_seed_out.rcp_seed     ),
-    .denom_frac_out   (gs_seed_out.denom_frac   ),
-    .denom_exp_out    (gs_seed_out.denom_exp    ),
-    .exp_norm_frac_out(gs_seed_out.exp_norm_frac),
-    .exp_adj_out      (gs_seed_out.exp_adj      ),
-    .x_mant_out       (gs_seed_out.x_mant       ),
-    .x_exp_out        (gs_seed_out.x_exp        ),
-    .flags_out        (gs_seed_out.flags        )
+    .rcp_seed_out (gs_seed_out.rcp_seed ),
+    .norm_frac_out(gs_seed_out.norm_frac),
+    .norm_exp_out (gs_seed_out.norm_exp ),
+    .x_mant_out   (gs_seed_out.x_mant   ),
+    .x_exp_out    (gs_seed_out.x_exp    ),
+    .flags_out    (gs_seed_out.flags    )
 );
 
 // Pipeline register between gs_seed and gs_mul
@@ -695,27 +690,23 @@ seed_mul_pipe_inst (
 
 // Stage VII: Goldschmidt parallel multiplication
 hsf4es_gs_mul #(
-    .EXPONENT_WIDTH(EXPONENT_WIDTH),
-    .MANTISSA_WIDTH(MANTISSA_WIDTH),
-    .LUT_GUARD_BITS(LUT_GUARD_BITS)
+    .EXPONENT_WIDTH(EXPONENT_WIDTH ),
+    .MANTISSA_WIDTH(MANTISSA_WIDTH ),
+    .EN_DAZ_MODE   (EN_DAZ_FTZ_MODE),
+    .LUT_GUARD_BITS(LUT_GUARD_BITS )
 )
 gs_mul_inst (
     .x_mant_in        (gs_mul_in.x_mant        ),
     .x_exp_in         (gs_mul_in.x_exp         ),
     .rcp_seed_in      (gs_mul_in.rcp_seed      ),
-    .denom_frac_in    (gs_mul_in.denom_frac    ),
-    .denom_exp_in     (gs_mul_in.denom_exp     ),
-    .exp_norm_frac_in (gs_mul_in.exp_norm_frac ),
-    .exp_adj_in       (gs_mul_in.exp_adj       ),
+    .norm_frac_in     (gs_mul_in.norm_frac     ),
+    .norm_exp_in      (gs_mul_in.norm_exp      ),
     .flags_in         (gs_mul_in.flags         ),
 
     .gs_num_out       (gs_mul_out.gs_num       ),
     .gs_eps_out       (gs_mul_out.gs_eps       ),
-    .silu_exp_out     (gs_mul_out.silu_exp     ),
+    .result_exp_out   (gs_mul_out.result_exp   ),
     .exp_norm_frac_out(gs_mul_out.exp_norm_frac),
-    .exp_adj_out      (gs_mul_out.exp_adj      ),
-    .x_mant_out       (gs_mul_out.x_mant       ),
-    .x_exp_out        (gs_mul_out.x_exp        ),
     .flags_out        (gs_mul_out.flags        )
 );
 
@@ -739,20 +730,14 @@ hsf4es_gs_corr_mul #(
 gs_corr_mul_inst (
     .gs_num_in        (gs_corr_mul_in.gs_num        ),
     .gs_eps_in        (gs_corr_mul_in.gs_eps        ),
-    .silu_exp_in      (gs_corr_mul_in.silu_exp      ),
+    .result_exp_in    (gs_corr_mul_in.result_exp    ),
     .exp_norm_frac_in (gs_corr_mul_in.exp_norm_frac ),
-    .exp_adj_in       (gs_corr_mul_in.exp_adj       ),
-    .x_mant_in        (gs_corr_mul_in.x_mant        ),
-    .x_exp_in         (gs_corr_mul_in.x_exp         ),
     .flags_in         (gs_corr_mul_in.flags         ),
 
     .gs_num_out       (gs_corr_mul_out.gs_num       ),
     .corr_term_out    (gs_corr_mul_out.corr_term    ),
-    .silu_exp_out     (gs_corr_mul_out.silu_exp     ),
+    .result_exp_out   (gs_corr_mul_out.result_exp   ),
     .exp_norm_frac_out(gs_corr_mul_out.exp_norm_frac),
-    .exp_adj_out      (gs_corr_mul_out.exp_adj      ),
-    .x_mant_out       (gs_corr_mul_out.x_mant       ),
-    .x_exp_out        (gs_corr_mul_out.x_exp        ),
     .flags_out        (gs_corr_mul_out.flags        )
 );
 
@@ -777,11 +762,8 @@ hsf4es_gs_corr_acc #(
 gs_corr_acc_inst (
     .gs_num_in       (gs_corr_acc_in.gs_num       ),
     .corr_term_in    (gs_corr_acc_in.corr_term    ),
-    .silu_exp_in     (gs_corr_acc_in.silu_exp     ),
-    .x_mant_in       (gs_corr_acc_in.x_mant       ),
-    .x_exp_in        (gs_corr_acc_in.x_exp        ),
+    .result_exp_in   (gs_corr_acc_in.result_exp   ),
     .exp_norm_frac_in(gs_corr_acc_in.exp_norm_frac),
-    .exp_adj_in      (gs_corr_acc_in.exp_adj      ),
     .flags_in        (gs_corr_acc_in.flags        ),
 
     .s1_norm_frac_out(gs_corr_acc_s1_out.norm_frac),

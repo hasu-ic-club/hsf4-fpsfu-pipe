@@ -11,12 +11,14 @@
 // AUTHOR:    Onodera Tsusaki
 // EMAIL:     apertureelectronic@outlook.com
 //-------------------------------------------------------------------------
-// RELEASE VERSION: 0.1
-// VERSION DESCRIPTION: First Edition
+// RELEASE VERSION: 0.2
+// VERSION DESCRIPTION: Merge mutually exclusive datapaths
 //-------------------------------------------------------------------------
 // RELEASES:
 // VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 // 0.1        O. Tsusaki    2026/12/19    First Edition
+// 0.2        O. Tsusaki    2026/12/23    Merge mutually exclusive datapaths
+//                                        to reduce pipeline registers
 //-------------------------------------------------------------------------
 // PURPOSE: Range reduction and LUT address generation unit of HSF4ES.
 //-------------------------------------------------------------------------
@@ -24,6 +26,7 @@
 // PARAMETER NAME  RANGE   DESCRIPTION                 DEFAULT VALUE
 // EXPONENT_WIDTH  1-32    Exponent bit width          8
 // MANTISSA_WIDTH  1-23    Mantissa bit width          23
+// EN_DAZ_MODE     bool_e  Enable DAZ input masking    BOOL_FALSE
 // LUT_DEPTH_EXP2  1-12    Base LUT segment exp2 k     7
 // LUT_GUARD_BITS  >=4     Internal fractional guard   4
 //                         bits
@@ -39,14 +42,16 @@
 
 // Range reduction and LUT address generation unit of HSF4ES
 module hsf4es_exp_rr
+import hs_ifr_misc_typedefs_pkg::*;
 import hs_math_basic_pkg::max;
 import hsf4_typedef_pkg::*;
 import hsf4es_typedef_pkg::*;
 #(
-    parameter int EXPONENT_WIDTH = 8,
-    parameter int MANTISSA_WIDTH = 23,
-    parameter int LUT_DEPTH_EXP2 = 7,
-    parameter int LUT_GUARD_BITS = HSF4_DEFAULT_GUARD_BITS,
+    parameter int    EXPONENT_WIDTH = 8,
+    parameter int    MANTISSA_WIDTH = 23,
+    parameter bool_e EN_DAZ_MODE    = BOOL_FALSE,
+    parameter int    LUT_DEPTH_EXP2 = 7,
+    parameter int    LUT_GUARD_BITS = HSF4_DEFAULT_GUARD_BITS,
     `LP_MODULE int SCALE_PP_HI_W  = hsf4es_scale_pp_hi_width(EXPONENT_WIDTH,
                   MANTISSA_WIDTH,
                   LUT_GUARD_BITS
@@ -69,23 +74,27 @@ import hsf4es_typedef_pkg::*;
                   LUT_GUARD_BITS
     ),
     `LP_MODULE int EXP_BASE_W     = max(EXPONENT_WIDTH, $clog2(MANTISSA_WIDTH + 4)),
-    `LP_MODULE int OUT_EXP_W      = EXP_BASE_W + 2
+    `LP_MODULE int OUT_EXP_W      = EXP_BASE_W + 2,
+    `LP_MODULE int X_EXP_W        = hsf4es_x_exp_width(EXPONENT_WIDTH,
+                  MANTISSA_WIDTH,
+                  EN_DAZ_MODE
+    )
 )
 (
     input  logic        [SCALE_PP_HI_W - 1:0]  scale_pp_hi_in,
     input  logic        [SCALE_PP_MID_W - 1:0] scale_pp_mid_in,
     input  logic        [SCALE_PP_LO_W - 1:0]  scale_pp_lo_in,
     input  logic        [EXP_SFT_AMT_W - 1:0]  rshift_amt_in,
-    input  logic        [MANTISSA_WIDTH:0]     x_mant_in,
-    input  logic signed [OUT_EXP_W - 1:0]      x_exp_in,
+    input  logic        [MANTISSA_WIDTH - 1:0] x_mant_in,
+    input  logic signed [X_EXP_W - 1:0]        x_exp_in,
     input  es_scale_flags_s                    flags_in,
 
     output logic        [LUT_ADDR_WIDTH - 1:0] lut_addr_out,
     output logic signed [POLY_DELTA_W - 1:0]   poly_delta_s_out,
     output logic                               poly_delta_lsb_out,
     output logic signed [OUT_EXP_W - 1:0]      exp_out,
-    output logic        [MANTISSA_WIDTH:0]     x_mant_out,
-    output logic signed [OUT_EXP_W - 1:0]      x_exp_out,
+    output logic        [MANTISSA_WIDTH - 1:0] x_mant_out,
+    output logic signed [X_EXP_W - 1:0]        x_exp_out,
     output es_rr_flags_s                       flags_out
 );
 

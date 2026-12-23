@@ -11,12 +11,14 @@
 // AUTHOR:    Onodera Tsusaki
 // EMAIL:     apertureelectronic@outlook.com
 //-------------------------------------------------------------------------
-// RELEASE VERSION: 0.1
-// VERSION DESCRIPTION: First Edition
+// RELEASE VERSION: 0.2
+// VERSION DESCRIPTION: Merge mutually exclusive datapaths
 //-------------------------------------------------------------------------
 // RELEASES:
 // VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 // 0.1        O. Tsusaki    2026/12/20    First Edition
+// 0.2        O. Tsusaki    2026/12/23    Merge mutually exclusive datapaths
+//                                        to reduce pipeline registers
 //-------------------------------------------------------------------------
 // PURPOSE: Polynomial accumulation and SiLU denominator (1 + e^y)
 //          normalization unit of HSF4ES.
@@ -25,6 +27,7 @@
 // PARAMETER NAME  RANGE           DESCRIPTION                 DEFAULT VALUE
 // EXPONENT_WIDTH  1-32            Exponent bit width          8
 // MANTISSA_WIDTH  1-23            Mantissa bit width          23
+// EN_DAZ_MODE     bool_e          Enable DAZ input masking    BOOL_FALSE
 // LUT_DEPTH_EXP2  1-12            Base LUT segment exp2 k     7
 // LUT_POLY_TYPE   lut_poly_type_e Polynomial degree           LUT_POLY_QUADRATIC
 // LUT_GUARD_BITS  >=4             Internal fractional guard   4
@@ -41,12 +44,14 @@
 
 // Polynomial accumulation and SiLU denominator normalization unit of HSF4ES
 module hsf4es_pacc_denom
+import hs_ifr_misc_typedefs_pkg::*;
 import hs_math_basic_pkg::max;
 import hsf4_typedef_pkg::*;
 import hsf4es_typedef_pkg::*;
 #(
     parameter int             EXPONENT_WIDTH = 8,
     parameter int             MANTISSA_WIDTH = 23,
+    parameter bool_e          EN_DAZ_MODE    = BOOL_FALSE,
     parameter int             LUT_DEPTH_EXP2 = 7,
     parameter lut_poly_type_e LUT_POLY_TYPE  = LUT_POLY_QUADRATIC,
     parameter int             LUT_GUARD_BITS = HSF4_DEFAULT_GUARD_BITS,
@@ -74,23 +79,33 @@ import hsf4es_typedef_pkg::*;
         (max(POLY_FRAC_W - 2 * LUT_DEPTH_EXP2, 1) + 2) : 1,
     `LP_MODULE int EXP_BASE_W                = max(EXPONENT_WIDTH, $clog2(MANTISSA_WIDTH + 4)),
     `LP_MODULE int OUT_EXP_W                 = EXP_BASE_W + 2,
-    `LP_MODULE int EXP_SUM_W                 = OUT_EXP_W + 1
+    `LP_MODULE int EXP_SUM_W                 = OUT_EXP_W + 1,
+    `LP_MODULE int X_EXP_W                   = hsf4es_x_exp_width(EXPONENT_WIDTH,
+                              MANTISSA_WIDTH,
+                              EN_DAZ_MODE
+    )
 )
 (
+    // Polynomial terms and exponent
     input  logic signed [C0_EFF_W - 1:0]       c0_eff_in,
     input  logic signed [POLY_TERM_P1_W - 1:0] poly_term_p1_in,
     input  logic signed [POLY_TERM_P2_W - 1:0] poly_term_p2_in,
     input  logic signed [OUT_EXP_W - 1:0]      exp_in,
-    input  logic        [MANTISSA_WIDTH:0]     x_mant_in,
-    input  logic signed [OUT_EXP_W - 1:0]      x_exp_in,
+
+    // Operand sideband
+    input  logic        [MANTISSA_WIDTH - 1:0] x_mant_in,
+    input  logic signed [X_EXP_W - 1:0]        x_exp_in,
+
+    // Control flags
     input  es_pmul_flags_s                     flags_in,
 
-    output logic        [POLY_FRAC_W - 1:0]    exp_norm_frac_out,
-    output logic signed [EXP_SUM_W - 1:0]      exp_adj_out,
-    output logic        [POLY_FRAC_W - 1:0]    denom_frac_out,
-    output logic signed [EXP_SUM_W - 1:0]      denom_exp_out,
-    output logic        [MANTISSA_WIDTH:0]     x_mant_out,
-    output logic signed [OUT_EXP_W - 1:0]      x_exp_out,
+    // Normalized sum: e^x for exp(x), or 1 + e^y denominator for SiLU(x)
+    output logic        [POLY_FRAC_W - 1:0]    norm_frac_out,
+    output logic signed [EXP_SUM_W - 1:0]      norm_exp_out,
+
+    // Operand sideband and flags outputs
+    output logic        [MANTISSA_WIDTH - 1:0] x_mant_out,
+    output logic signed [X_EXP_W - 1:0]        x_exp_out,
     output es_gs_flags_s                       flags_out
 );
 
@@ -120,7 +135,8 @@ logic                  y_neg;
 logic                  y_ge_two;
 logic                  y_lt_one;
 logic                  exp_sticky_extra;
-logic                  denom_exact_one;
+logic                  norm_sticky_extra;
+logic                  rcp_exact_one;
 
 // For linter
 logic                  _unused_ok;
@@ -191,70 +207,54 @@ assign y_neg                               = y_sum_s[POLY_FRAC_W + 4];
 assign y_ge_two                            = !y_neg && y_sum_s[POLY_FRAC_W + 3];
 assign y_lt_one                            = y_neg || (!y_sum_s[POLY_FRAC_W + 3] && !y_sum_s[POLY_FRAC_W + 2]);
 
-// EXP 1-bit boundary normalization and exact power-of-2 bypass
-always_comb begin : exp_norm_and_bypass
-    if (flags_in.pmul.exact_pow2) begin
-        exp_norm_frac_out = '0;
-        exp_sticky_extra  = flags_in.pmul.tiny_pos_sticky;
-        exp_adj_out       = exp_in_s;
-    end
-    else if (y_ge_two) begin
-        exp_norm_frac_out = y_sum_s[POLY_FRAC_W + 2:3];
-        exp_sticky_extra  = y_sum_s[2];
-        exp_adj_out       = exp_in_s + exp_sum_t'(1);
-    end
-    else if (y_lt_one) begin
-        exp_norm_frac_out = '0;
-        exp_sticky_extra  = 1'b0;
-        exp_adj_out       = exp_in_s;
-    end
-    else begin
-        exp_norm_frac_out = y_sum_s[POLY_FRAC_W + 1:2];
-        exp_sticky_extra  = 1'b0;
-        exp_adj_out       = exp_in_s;
-    end
-end : exp_norm_and_bypass
+// Shifted-out or exact power-of-2 sticky bit for exp(x)
+assign exp_sticky_extra                    = flags_in.pmul.exact_pow2 ? flags_in.pmul.tiny_pos_sticky :
+    (y_ge_two ? y_sum_s[2] : 1'b0);
 
-// SiLU denominator normalization
+// Normalize accumulated sum: e^x for exp(x), or 1 + e^y denominator for SiLU(x)
 always_comb begin : denom_norm
-    if (exp_in_s[EXP_SUM_W - 1]) begin
-        if (neg_exp_mag > MAX_NEG_EXP_S) begin
-            denom_frac_out  = '0;
-            denom_exp_out   = '0;
-            denom_exact_one = 1'b1;
+    if (is_silu_neg_exp) begin
+        if (flags_in.sideband.pass_x || (neg_exp_mag > MAX_NEG_EXP_S)) begin
+            norm_frac_out = '0;
+            norm_exp_out  = '0;
+            rcp_exact_one = 1'b1;
         end
         else if (y_ge_two) begin
-            denom_frac_out  = y_sum_s[POLY_FRAC_W + 2:3];
-            denom_exp_out   = exp_sum_t'(1);
-            denom_exact_one = 1'b0;
+            norm_frac_out = y_sum_s[POLY_FRAC_W + 2:3];
+            norm_exp_out  = exp_sum_t'(1);
+            rcp_exact_one = 1'b0;
         end
         else begin
-            denom_frac_out  = y_sum_s[POLY_FRAC_W + 1:2];
-            denom_exp_out   = '0;
-            denom_exact_one = 1'b0;
+            norm_frac_out = y_sum_s[POLY_FRAC_W + 1:2];
+            norm_exp_out  = '0;
+            rcp_exact_one = 1'b0;
         end
     end
     else begin
-        denom_exact_one = flags_in.pmul.exact_pow2 &&
+        rcp_exact_one = flags_in.sideband.is_silu &&
+            flags_in.pmul.exact_pow2 &&
             ((exp_in_s > MAX_POS_EXP_S) || (exp_in == '0));
 
         if (y_ge_two) begin
-            denom_frac_out = y_sum_s[POLY_FRAC_W + 2:3];
-            denom_exp_out  = exp_in_s + exp_sum_t'(1);
+            norm_frac_out = y_sum_s[POLY_FRAC_W + 2:3];
+            norm_exp_out  = exp_in_s + exp_sum_t'(1);
         end
         else if (y_lt_one) begin
-            denom_frac_out = '0;
-            denom_exp_out  = exp_in_s;
+            norm_frac_out = '0;
+            norm_exp_out  = exp_in_s;
         end
         else begin
-            denom_frac_out = y_sum_s[POLY_FRAC_W + 1:2];
-            denom_exp_out  = exp_in_s;
+            norm_frac_out = y_sum_s[POLY_FRAC_W + 1:2];
+            norm_exp_out  = exp_in_s;
         end
     end
 end : denom_norm
 
-assign flags_out.norm_sticky_extra = exp_sticky_extra;
-assign flags_out.denom_exact_one   = denom_exact_one;
+// Final rounding sticky bit for pacc_s2
+assign norm_sticky_extra                   = flags_in.sideband.is_silu ? !rcp_exact_one : exp_sticky_extra;
+
+assign flags_out.norm_sticky_extra         = norm_sticky_extra;
+assign flags_out.rcp_exact_one             = rcp_exact_one;
 
 // Pass operand and flags
 always_comb begin : pass_flags
@@ -270,7 +270,6 @@ always_comb begin : pass_flags
     flags_out.fast_ovfl     = flags_in.pmul.fast_ovfl;
     flags_out.fast_udfl     = flags_in.pmul.fast_udfl;
     flags_out.is_silu       = flags_in.sideband.is_silu;
-    flags_out.pass_x        = flags_in.sideband.pass_x;
 end : pass_flags
 
 // For linter
