@@ -11,12 +11,13 @@
 # AUTHOR:    Onodera Tsusaki
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
-# RELEASE VERSION: 1.0
-# VERSION DESCRIPTION: First Edition
+# RELEASE VERSION: 1.1
+# VERSION DESCRIPTION: Add dual-operand op_x_in / op_c_in test support for HSF4ESM
 #-------------------------------------------------------------------------
 # RELEASES:
 # VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 # 1.0        O. Tsusaki    2026/12/19    First Edition
+# 1.1        O. Tsusaki    2026/12/23    Add dual-operand test support.
 #-------------------------------------------------------------------------
 # PURPOSE: Reusable Cocotb test runners for HSF4 SFU verification.
 #
@@ -66,6 +67,7 @@ class VariantTestSpec:
     pipeline_latency: int
     opcode_encoder: Callable[[SfuOp], int] | None = None
     has_div_zero: bool = True
+    has_op_c: bool = False
 
 
 @dataclass(frozen=True)
@@ -196,7 +198,20 @@ async def read_format(duv, spec: VariantTestSpec) -> Format:
     assert 1 <= fmt.exp_bits <= 32 and 1 <= fmt.mant_bits <= 23, (
         f"Unsupported RTL format {fmt}"
     )
-    for port in (duv.op_in, duv.result_out):
+    if spec.has_op_c:
+        assert hasattr(duv, "op_x_in") and hasattr(duv, "op_c_in"), (
+            f"Variant {spec.name} expects op_x_in and op_c_in ports"
+        )
+        assert not hasattr(duv, "op_in"), (
+            f"Variant {spec.name} expects op_in port to be absent"
+        )
+        data_ports = (duv.op_x_in, duv.op_c_in, duv.result_out)
+    else:
+        assert not hasattr(duv, "op_x_in") and not hasattr(duv, "op_c_in"), (
+            f"Variant {spec.name} expects op_x_in/op_c_in ports to be absent"
+        )
+        data_ports = (duv.op_in, duv.result_out)
+    for port in data_ports:
         assert len(port) == fmt.width, (
             f"Port width {len(port)} disagrees with {fmt}"
         )
@@ -238,20 +253,33 @@ async def make_testbench(
     )
     cocotb.log.info("Test %s: %s", tag, context)
 
-    bench = SfuTestbench(
-        duv,
-        exponent_width=fmt.exp_bits,
-        mantissa_width=fmt.mant_bits,
-        rounding_mode=fmt.mode,
-        pipeline_latency=fmt.latency,
-        predictor=lambda op, opcode: FloatingPoint.sf_eval(
+    if spec.has_op_c:
+        predictor = lambda op_x, op_c, opcode: FloatingPoint.sf_eval_mul(
+            fmt.mant_bits,
+            fmt.exp_bits,
+            op_x,
+            op_c,
+            opcode,
+            fmt.mode,
+            fmt.en_daz_ftz_mode,
+        )
+    else:
+        predictor = lambda op, opcode: FloatingPoint.sf_eval(
             fmt.mant_bits,
             fmt.exp_bits,
             op,
             opcode,
             fmt.mode,
             fmt.en_daz_ftz_mode,
-        ),
+        )
+
+    bench = SfuTestbench(
+        duv,
+        exponent_width=fmt.exp_bits,
+        mantissa_width=fmt.mant_bits,
+        rounding_mode=fmt.mode,
+        pipeline_latency=fmt.latency,
+        predictor=predictor,
         source_rng=cfg.make_rng(f"{tag}.source"),
         sink_rng=cfg.make_rng(f"{tag}.sink"),
         max_stall_cycles=int(cfg.extra.get("max_stall_cycles", 1024)),
@@ -327,7 +355,14 @@ def directed_vectors(fmt: Format, spec: VariantTestSpec):
                     magnitudes.update((max(0, val - 1), val, min(max_finite, val + 1)))
 
         # Targeted natural-exp and SiLU boundaries: multiples of ln(2), SiLU minimum, ovfl/udfl edges
-        if SfuOp.EXP in spec.supported_ops or SfuOp.SILU in spec.supported_ops:
+        has_exp_ops = any(
+            op in spec.supported_ops
+            for op in (SfuOp.EXP, SfuOp.SILU, SfuOp.EXP_MUL, SfuOp.SILU_MUL)
+        )
+        has_silu_ops = any(
+            op in spec.supported_ops for op in (SfuOp.SILU, SfuOp.SILU_MUL)
+        )
+        if has_exp_ops:
             with localcontext() as ctx:
                 ctx.prec = 40
                 ln2 = Decimal(2).ln()
@@ -342,13 +377,23 @@ def directed_vectors(fmt: Format, spec: VariantTestSpec):
                     max(1, min_sub_mag),
                     max(1, min_sub_mag + 1),
                 }
+                if spec.has_op_c:
+                    cancel_k = max_e + min_sub_mag
+                    k_targets.update(
+                        (
+                            max(1, cancel_k - 1),
+                            max(1, cancel_k),
+                            max(1, cancel_k + 1),
+                            max(1, max_e + max_e),
+                        )
+                    )
                 for k_int in k_targets:
                     enc = fmt.encode_positive_real(Decimal(k_int) * ln2)
                     if enc is not None:
                         magnitudes.update(
                             (max(0, enc - 1), enc, min(max_finite, enc + 1))
                         )
-                if SfuOp.SILU in spec.supported_ops:
+                if has_silu_ops:
                     for real_val in (
                         Decimal("1.2784645427610738"),
                         Decimal("2.39935728051547"),
@@ -360,8 +405,65 @@ def directed_vectors(fmt: Format, spec: VariantTestSpec):
                             )
 
     signed = sorted(magnitudes | {val | fmt.sign_bit for val in magnitudes})
-    for val, opcode in product(signed, spec.supported_ops):
-        yield SfuInput(val, opcode)
+    if not spec.has_op_c:
+        for val, opcode in product(signed, spec.supported_ops):
+            yield SfuInput(val, opcode)
+        return
+
+    # Dual-operand directed matrix: special cross-product + x sweep + exact c*exp(0)
+    bias = fmt.exp_max // 2
+    one = fmt.encode_pow2(bias) if fmt.exp_max > 1 else min_subnormal
+    near_two = (one | max_subnormal) if fmt.exp_max > 1 else max_finite
+    core_mags = {
+        0,
+        min_subnormal,
+        max_subnormal,
+        one,
+        near_two,
+        max_finite,
+        fmt.inf,
+        min_nan,
+    }
+    if fmt.exp_max > 1:
+        core_mags.add(fmt.min_normal)
+    core_signed = sorted(core_mags | {val | fmt.sign_bit for val in core_mags})
+
+    seen: set[tuple[int, int, SfuOp]] = set()
+
+    def _emit(x_val: int, c_val: int, op: SfuOp):
+        key = (x_val, c_val, op)
+        if key not in seen:
+            seen.add(key)
+            return SfuInput(x_val, op, op_c=c_val)
+        return None
+
+    # 1. Exhaustive special-value and boundary cross-product
+    for x_val, c_val, opcode in product(core_signed, core_signed, spec.supported_ops):
+        item = _emit(x_val, c_val, opcode)
+        if item is not None:
+            yield item
+
+    # 2. Sweep full x edge set against representative operand C values
+    rep_c_vals = sorted(
+        {
+            one,
+            one | fmt.sign_bit,
+            near_two,
+            min_subnormal,
+            max_finite | fmt.sign_bit,
+        }
+    )
+    for x_val, c_val, opcode in product(signed, rep_c_vals, spec.supported_ops):
+        item = _emit(x_val, c_val, opcode)
+        if item is not None:
+            yield item
+
+    # 3. Exact c * exp(+-0) == c across all operand C edge values
+    for x_val in (0, fmt.sign_bit):
+        for c_val, opcode in product(signed, spec.supported_ops):
+            item = _emit(x_val, c_val, opcode)
+            if item is not None:
+                yield item
 
 
 def random_finite_vectors(fmt: Format, spec: VariantTestSpec, rng, count: int):
@@ -372,7 +474,11 @@ def random_finite_vectors(fmt: Format, spec: VariantTestSpec, rng, count: int):
 
     # In-range exponent window for exp / exp2: roughly [-M - 3, E]
     exp_win_lo = max(0, bias - fmt.mant_bits - 3)
-    exp_win_hi = min(max_exp, bias + fmt.exp_bits)
+    exp_win_hi = min(max_exp, bias + fmt.exp_bits + int(spec.has_op_c))
+    c_mid_lo = max(0, bias - 8)
+    c_mid_hi = min(max_exp, bias + 8)
+    mant_mask = (1 << fmt.mant_bits) - 1
+    hi_mant_mask = mant_mask ^ ((1 << max(0, fmt.mant_bits - 4)) - 1)
 
     num_ops = len(spec.supported_ops)
     for index in range(count):
@@ -384,7 +490,13 @@ def random_finite_vectors(fmt: Format, spec: VariantTestSpec, rng, count: int):
             exp_val = rng.randint(0, max_exp)
         elif bucket == 1:
             exp_val = rng.choice(edges)
-        elif bucket == 2 and opcode in (SfuOp.EXP2, SfuOp.EXP, SfuOp.SILU):
+        elif bucket == 2 and opcode in (
+            SfuOp.EXP2,
+            SfuOp.EXP,
+            SfuOp.SILU,
+            SfuOp.EXP_MUL,
+            SfuOp.SILU_MUL,
+        ):
             exp_val = rng.randint(exp_win_lo, exp_win_hi)
         elif bucket == 2 and opcode == SfuOp.RCP:
             # Bias toward large exponents that generate subnormal reciprocals
@@ -397,7 +509,27 @@ def random_finite_vectors(fmt: Format, spec: VariantTestSpec, rng, count: int):
 
         mant_val = rng.getrandbits(fmt.mant_bits)
         bits = sign | (exp_val << fmt.mant_bits) | mant_val
-        yield SfuInput(bits, opcode)
+        if not spec.has_op_c:
+            yield SfuInput(bits, opcode)
+            continue
+
+        c_sign = rng.choice((0, fmt.sign_bit))
+        c_bucket = (index // num_ops) % 5
+        if c_bucket == 0:
+            c_exp = rng.randint(c_mid_lo, c_mid_hi)
+            c_mant = rng.getrandbits(fmt.mant_bits)
+        elif c_bucket == 1:
+            c_exp = rng.choice(edges)
+            c_mant = rng.getrandbits(fmt.mant_bits)
+        elif c_bucket == 2:
+            # Adversarial mantissa near 2.0 to stress multiplier precision
+            c_exp = rng.randint(c_mid_lo, c_mid_hi)
+            c_mant = hi_mant_mask | rng.getrandbits(fmt.mant_bits)
+        else:
+            c_exp = rng.randint(0, max_exp)
+            c_mant = rng.getrandbits(fmt.mant_bits)
+        op_c_bits = c_sign | (c_exp << fmt.mant_bits) | c_mant
+        yield SfuInput(bits, opcode, op_c=op_c_bits)
 
 
 async def run_directed_extremes(duv, spec: VariantTestSpec) -> None:
@@ -410,10 +542,20 @@ async def run_random_binary(duv, spec: VariantTestSpec) -> None:
     bench, fmt, cfg = await make_testbench(duv, spec, f"{spec.name}.random_binary")
     rng = cfg.make_rng(f"{spec.name}.random_binary.vectors")
     ops = spec.supported_ops
-    vectors = (
-        SfuInput(rng.getrandbits(fmt.width), rng.choice(ops))
-        for _ in range(cfg.random_cycles)
-    )
+    if spec.has_op_c:
+        vectors = (
+            SfuInput(
+                rng.getrandbits(fmt.width),
+                rng.choice(ops),
+                op_c=rng.getrandbits(fmt.width),
+            )
+            for _ in range(cfg.random_cycles)
+        )
+    else:
+        vectors = (
+            SfuInput(rng.getrandbits(fmt.width), rng.choice(ops))
+            for _ in range(cfg.random_cycles)
+        )
     await bench.reset(cycles=cfg.reset_cycles)
     await bench.run(vectors)
 
@@ -436,6 +578,32 @@ async def run_exhaustive_small_width(duv, spec: VariantTestSpec) -> None:
     assert 0 <= limit <= 12, (
         f"exhaustive_bits must be between 0 and 12, got {limit}"
     )
+
+    if spec.has_op_c:
+        pair_limit = min(limit + 1, 10)
+        if (2 * fmt.width) > pair_limit:
+            cocotb.log.info(
+                "E=%d M=%d pair_width=%d exceeds %d-bit dual-operand exhaustive limit; skipping",
+                fmt.exp_bits,
+                fmt.mant_bits,
+                2 * fmt.width,
+                pair_limit,
+            )
+            return
+
+        bench, _, _ = await make_testbench(
+            duv, spec, f"{spec.name}.exhaustive_small", fmt
+        )
+        await bench.reset(cycles=cfg.reset_cycles)
+        await bench.run(
+            SfuInput(op_x, opcode, op_c=op_c)
+            for op_x, op_c, opcode in product(
+                range(1 << fmt.width),
+                range(1 << fmt.width),
+                spec.supported_ops,
+            )
+        )
+        return
 
     if fmt.width > limit:
         cocotb.log.info(
@@ -474,7 +642,11 @@ async def run_flow_control(duv, spec: VariantTestSpec) -> None:
         fmt.inf - 1,
     ]
     stall_vectors = [
-        SfuInput(op_bits, ops[idx % len(ops)])
+        SfuInput(
+            op_bits,
+            ops[idx % len(ops)],
+            op_c=(one | (fmt.sign_bit if (idx & 1) else 0)) if spec.has_op_c else None,
+        )
         for idx, op_bits in enumerate(base_operands)
     ]
     needed = max(0, fmt.capacity + 2 - len(stall_vectors))
@@ -533,7 +705,11 @@ async def run_flow_control(duv, spec: VariantTestSpec) -> None:
 
     await bench.reset(cycles=cfg.reset_cycles)
     recovery_vectors = [
-        SfuInput(0 if op in (SfuOp.EXP2, SfuOp.EXP) else one, op)
+        SfuInput(
+            0 if op in (SfuOp.EXP2, SfuOp.EXP, SfuOp.EXP_MUL) else one,
+            op,
+            op_c=one if spec.has_op_c else None,
+        )
         for op in ops
     ]
     await bench.run(recovery_vectors)

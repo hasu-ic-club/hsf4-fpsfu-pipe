@@ -11,12 +11,14 @@
 # AUTHOR:    Onodera Tsusaki
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
-# RELEASE VERSION: 1.0
-# VERSION DESCRIPTION: First Edition
+# RELEASE VERSION: 1.1
+# VERSION DESCRIPTION: Add optional operand C for dual-operand variants
 #-------------------------------------------------------------------------
 # RELEASES:
 # VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 # 1.0        O. Tsusaki    2026/12/17    First Edition (adapted from HSF3)
+# 1.1        O. Tsusaki    2026/12/23    Add optional operand C for
+#                                        dual-operand variants.
 #-------------------------------------------------------------------------
 # PURPOSE: Input and output transaction types for the SFU DUV interface.
 #
@@ -33,12 +35,15 @@ from floating_point import SfuOp
 class SfuInput:
     op: int
     opcode: SfuOp
+    op_c: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "opcode", SfuOp(self.opcode))
 
-    def as_tuple(self) -> tuple[int, int]:
-        return self.op, int(self.opcode)
+    def as_tuple(self) -> tuple[int, int] | tuple[int, int, int]:
+        if self.op_c is None:
+            return self.op, int(self.opcode)
+        return self.op, int(self.opcode), self.op_c
 
 
 @dataclass(frozen=True)

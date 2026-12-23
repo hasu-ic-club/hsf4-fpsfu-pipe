@@ -101,6 +101,7 @@ jobs:
         - fprcp_pipe
         - fpexp_pipe
         - fpexpsilu_pipe
+        - fpexpsilu_scale_pipe
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4

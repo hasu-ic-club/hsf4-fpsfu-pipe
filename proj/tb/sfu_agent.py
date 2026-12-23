@@ -11,13 +11,14 @@
 # AUTHOR:    Onodera Tsusaki
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
-# RELEASE VERSION: 1.0
-# VERSION DESCRIPTION: First Edition
+# RELEASE VERSION: 1.1
+# VERSION DESCRIPTION: Add dual-operand op_x_in / op_c_in port support
 #-------------------------------------------------------------------------
 # RELEASES:
 # VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 # 1.0        O. Tsusaki    2026/12/17    First Edition (adapted from HSF3
 #                                        with Cocotb external ROM model)
+# 1.1        O. Tsusaki    2026/12/23    Add op_x_in / op_c_in port support.
 #-------------------------------------------------------------------------
 # PURPOSE: Handshake driver/monitor agent and optional 1-cycle synchronous
 #          external LUT ROM model for the SFU DUV interface.
@@ -50,6 +51,8 @@ class SfuAgent:
         self.ext_lut_rom = ext_lut_rom
 
         self._has_opcode = hasattr(duv, "opcode_in")
+        self._has_op_c = hasattr(duv, "op_c_in")
+        self._op_x_port = duv.op_x_in if hasattr(duv, "op_x_in") else duv.op_in
         self._has_div_zero = hasattr(duv, "div_zero_out")
         if self._has_opcode:
             self._opcode_encoder: Callable[[SfuOp], int] | None = (
@@ -59,14 +62,19 @@ class SfuAgent:
             self._opcode_encoder = None
 
         self.cycle = 0
-        self.held_input: tuple[int, int] | None = None
+        self.held_input: tuple[int, int] | tuple[int, int, int] | None = None
         self.held_output: tuple[int, int, int, int, int] | None = None
         self._ext_rom_q = 0
 
     def _drive_input(self, item: SfuInput | None) -> None:
         self.duv.op_valid.value = int(item is not None)
         if item is not None:
-            self.duv.op_in.value = item.op
+            self._op_x_port.value = item.op
+            if self._has_op_c:
+                assert item.op_c is not None, (
+                    f"{self.context}: op_c operand missing for dual-operand DUV"
+                )
+                self.duv.op_c_in.value = item.op_c
             if self._has_opcode and self._opcode_encoder is not None:
                 self.duv.opcode_in.value = self._opcode_encoder(item.opcode)
 
@@ -105,7 +113,9 @@ class SfuAgent:
         assert cycles > 0, f"reset cycles must be > 0, got {cycles}"
 
         self.duv.aresetn.value = 0
-        self.duv.op_in.value = 0
+        self._op_x_port.value = 0
+        if self._has_op_c:
+            self.duv.op_c_in.value = 0
         if self._has_opcode:
             self.duv.opcode_in.value = 0
         self.duv.ext_lut_data.value = 0

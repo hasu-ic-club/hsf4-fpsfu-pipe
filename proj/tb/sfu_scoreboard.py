@@ -11,13 +11,14 @@
 # AUTHOR:    Onodera Tsusaki
 # EMAIL:     apertureelectronic@outlook.com
 #-------------------------------------------------------------------------
-# RELEASE VERSION: 1.0
-# VERSION DESCRIPTION: First Edition
+# RELEASE VERSION: 1.1
+# VERSION DESCRIPTION: Add dual-operand transaction support
 #-------------------------------------------------------------------------
 # RELEASES:
 # VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
 # 1.0        O. Tsusaki    2026/12/17    First Edition (adapted from HSF3
 #                                        with < 1 ULP accuracy checking)
+# 1.1        O. Tsusaki    2026/12/23    Add dual-operand support.
 #-------------------------------------------------------------------------
 # PURPOSE: Reference-model scoreboard for the SFU DUV in cocotb tests.
 #
@@ -67,7 +68,7 @@ class SfuScoreboard:
         self.context = context
 
         self.expected_queue: deque[tuple[SfuInput, SfuPrediction]] = deque()
-        self.coverage: Counter[tuple[str, str, str]] = Counter()
+        self.coverage: Counter[tuple[str, ...]] = Counter()
         self.checked = 0
         self.exact_matches = 0
         self.max_ulp_error = 0.0
@@ -84,7 +85,10 @@ class SfuScoreboard:
         self.max_ulp_error = 0.0
 
     def push_expected(self, inputs: SfuInput) -> None:
-        pred = self.predictor(inputs.op, inputs.opcode)
+        if inputs.op_c is None:
+            pred = self.predictor(inputs.op, inputs.opcode)
+        else:
+            pred = self.predictor(inputs.op, inputs.op_c, inputs.opcode)
         self.expected_queue.append((inputs, pred))
 
     def check_one(self, actual: SfuOutput, cycle: int) -> None:
@@ -95,6 +99,7 @@ class SfuScoreboard:
 
         inputs, pred = self.expected_queue.popleft()
         op_name = SfuOp(inputs.opcode).name
+        call_desc = self._fmt_call(inputs)
         actual_cat = self._classify(actual.result)
 
         # Verify exception flags match actual result bits
@@ -102,14 +107,14 @@ class SfuScoreboard:
         exp_inf = int(actual_cat == "inf")
         assert actual.is_nan == exp_nan and actual.is_inf == exp_inf, (
             f"{self.context} tx={self.checked + 1} cycle={cycle}: "
-            f"{op_name}({self._hex(inputs.op)}) flag/result mismatch: "
+            f"{call_desc} flag/result mismatch: "
             f"result={self._hex(actual.result)} ({actual_cat}) "
             f"flags={actual.as_tuple()[1:]}"
         )
 
         assert actual.is_div_zero == pred.is_div_zero, (
             f"{self.context} tx={self.checked + 1} cycle={cycle}: "
-            f"{op_name}({self._hex(inputs.op)}) div_zero mismatch: "
+            f"{call_desc} div_zero mismatch: "
             f"got {actual.is_div_zero} expected {pred.is_div_zero}"
         )
 
@@ -131,7 +136,17 @@ class SfuScoreboard:
         else:
             self._check_ulp_bound(inputs, actual, pred, cycle)
 
-        self.coverage[(op_name, self._classify(inputs.op), actual_cat)] += 1
+        if inputs.op_c is None:
+            self.coverage[(op_name, self._classify(inputs.op), actual_cat)] += 1
+        else:
+            self.coverage[
+                (
+                    op_name,
+                    self._classify(inputs.op),
+                    self._classify(inputs.op_c),
+                    actual_cat,
+                )
+            ] += 1
         self.checked += 1
 
     def _is_valid_ovfl_boundary(
@@ -219,14 +234,19 @@ class SfuScoreboard:
         cycle: int,
         reason: str,
     ) -> None:
-        op_name = SfuOp(inputs.opcode).name
         raise AssertionError(
             f"{self.context} tx={self.checked + 1} cycle={cycle}: "
-            f"{op_name}({self._hex(inputs.op)}) {reason}: "
+            f"{self._fmt_call(inputs)} {reason}: "
             f"got {self._hex(actual.result)} flags={actual.as_tuple()[1:]} "
             f"expected {self._hex(pred.bits)} "
             f"flags={(pred.is_nan, pred.is_inf, pred.is_div_zero, pred.exception)}"
         )
+
+    def _fmt_call(self, inputs: SfuInput) -> str:
+        op_name = SfuOp(inputs.opcode).name
+        if inputs.op_c is None:
+            return f"{op_name}({self._hex(inputs.op)})"
+        return f"{op_name}(x={self._hex(inputs.op)}, c={self._hex(inputs.op_c)})"
 
     def _classify(self, bits: int) -> str:
         magnitude = bits & self.magnitude_mask

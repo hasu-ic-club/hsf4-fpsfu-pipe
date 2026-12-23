@@ -1,0 +1,180 @@
+#+FHDR--------------------------------------------------------------------
+# Copyright 2025-2026 Hasunosora IC Design Club
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# http://www.apache.org/licenses/LICENSE-2.0
+#-------------------------------------------------------------------------
+# FILE NAME: cases.yaml
+# AUTHOR:    Onodera Tsusaki
+# EMAIL:     apertureelectronic@outlook.com
+#-------------------------------------------------------------------------
+# RELEASE VERSION: 1.0
+# VERSION DESCRIPTION: First Edition
+#-------------------------------------------------------------------------
+# RELEASES:
+# VERSION    AUTHOR        RELEASE DATE  DESCRIPTION
+# 1.0        O. Tsusaki    2026/12/23    First Edition
+#-------------------------------------------------------------------------
+# PURPOSE: Simulation parameter matrix for hsf4esm_fpexpsilu_scale_pipe core.
+#
+#-FHDR--------------------------------------------------------------------
+
+core: hasunosora:arith:fpexpsilu_scale_pipe
+name: fpexpsilu_scale_pipe
+
+# Supported formats (M <= 23) x 4 IEEE 754 rounding modes:
+#   FP_ROUND_MODE: 0=rne (ties to even), 1=rtz (toward zero),
+#                  2=rtp (toward +inf),  3=rtn (toward -inf)
+cases:
+# FP32 (E=8, M=23, TIER2)
+- id: fp32_rne
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 23, FP_ROUND_MODE: 0 }
+- id: fp32_rtz
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 23, FP_ROUND_MODE: 1 }
+- id: fp32_rtp
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 23, FP_ROUND_MODE: 2 }
+- id: fp32_rtn
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 23, FP_ROUND_MODE: 3 }
+
+# Custom mid-tier format (E=8, M=15, TIER2 truncation)
+- id: e8m15_rne
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 15, FP_ROUND_MODE: 0 }
+
+# Tier boundary (E=8, M=12 / M=11)
+- id: e8m12_rne
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 12, FP_ROUND_MODE: 0 }
+- id: e8m11_rne
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 11, FP_ROUND_MODE: 0 }
+
+# Asymmetric wide-mantissa / narrow-exponent edge
+- id: e5m23_rne
+  params: { EXPONENT_WIDTH: 5, MANTISSA_WIDTH: 23, FP_ROUND_MODE: 0 }
+
+# FP16 (E=5, M=10, TIER1)
+- id: fp16_rne
+  params: { EXPONENT_WIDTH: 5, MANTISSA_WIDTH: 10, FP_ROUND_MODE: 0 }
+- id: fp16_rtz
+  params: { EXPONENT_WIDTH: 5, MANTISSA_WIDTH: 10, FP_ROUND_MODE: 1 }
+- id: fp16_rtp
+  params: { EXPONENT_WIDTH: 5, MANTISSA_WIDTH: 10, FP_ROUND_MODE: 2 }
+- id: fp16_rtn
+  params: { EXPONENT_WIDTH: 5, MANTISSA_WIDTH: 10, FP_ROUND_MODE: 3 }
+
+# BF16 (E=8, M=7, TIER0)
+- id: bf16_rne
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 7, FP_ROUND_MODE: 0 }
+- id: bf16_rtz
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 7, FP_ROUND_MODE: 1 }
+- id: bf16_rtp
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 7, FP_ROUND_MODE: 2 }
+- id: bf16_rtn
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 7, FP_ROUND_MODE: 3 }
+
+# FP8 E4M3 (E=4, M=3, TIER0)
+- id: fp8_e4m3_rne
+  params: { EXPONENT_WIDTH: 4, MANTISSA_WIDTH: 3, FP_ROUND_MODE: 0 }
+- id: fp8_e4m3_rtz
+  params: { EXPONENT_WIDTH: 4, MANTISSA_WIDTH: 3, FP_ROUND_MODE: 1 }
+- id: fp8_e4m3_rtp
+  params: { EXPONENT_WIDTH: 4, MANTISSA_WIDTH: 3, FP_ROUND_MODE: 2 }
+- id: fp8_e4m3_rtn
+  params: { EXPONENT_WIDTH: 4, MANTISSA_WIDTH: 3, FP_ROUND_MODE: 3 }
+
+# FP8 E5M2 (E=5, M=2, TIER0)
+- id: fp8_e5m2_rne
+  params: { EXPONENT_WIDTH: 5, MANTISSA_WIDTH: 2, FP_ROUND_MODE: 0 }
+- id: fp8_e5m2_rtz
+  params: { EXPONENT_WIDTH: 5, MANTISSA_WIDTH: 2, FP_ROUND_MODE: 1 }
+- id: fp8_e5m2_rtp
+  params: { EXPONENT_WIDTH: 5, MANTISSA_WIDTH: 2, FP_ROUND_MODE: 2 }
+- id: fp8_e5m2_rtn
+  params: { EXPONENT_WIDTH: 5, MANTISSA_WIDTH: 2, FP_ROUND_MODE: 3 }
+
+# FP4 E2M1 (E=2, M=1, TIER0 dual-operand exhaustive)
+- id: fp4_e2m1_rne
+  params: { EXPONENT_WIDTH: 2, MANTISSA_WIDTH: 1, FP_ROUND_MODE: 0 }
+- id: fp4_e2m1_rtz
+  params: { EXPONENT_WIDTH: 2, MANTISSA_WIDTH: 1, FP_ROUND_MODE: 1 }
+- id: fp4_e2m1_rtp
+  params: { EXPONENT_WIDTH: 2, MANTISSA_WIDTH: 1, FP_ROUND_MODE: 2 }
+- id: fp4_e2m1_rtn
+  params: { EXPONENT_WIDTH: 2, MANTISSA_WIDTH: 1, FP_ROUND_MODE: 3 }
+
+# Minimal exponent edge case (E=1, M=3, TIER0 dual-operand exhaustive)
+- id: e1m3_rne
+  params: { EXPONENT_WIDTH: 1, MANTISSA_WIDTH: 3, FP_ROUND_MODE: 0 }
+- id: e1m3_rtz
+  params: { EXPONENT_WIDTH: 1, MANTISSA_WIDTH: 3, FP_ROUND_MODE: 1 }
+- id: e1m3_rtp
+  params: { EXPONENT_WIDTH: 1, MANTISSA_WIDTH: 3, FP_ROUND_MODE: 2 }
+- id: e1m3_rtn
+  params: { EXPONENT_WIDTH: 1, MANTISSA_WIDTH: 3, FP_ROUND_MODE: 3 }
+
+# Minimal mantissa edge case (E=3, M=1, TIER0 dual-operand exhaustive)
+- id: e3m1_rne
+  params: { EXPONENT_WIDTH: 3, MANTISSA_WIDTH: 1, FP_ROUND_MODE: 0 }
+- id: e3m1_rtz
+  params: { EXPONENT_WIDTH: 3, MANTISSA_WIDTH: 1, FP_ROUND_MODE: 1 }
+- id: e3m1_rtp
+  params: { EXPONENT_WIDTH: 3, MANTISSA_WIDTH: 1, FP_ROUND_MODE: 2 }
+- id: e3m1_rtn
+  params: { EXPONENT_WIDTH: 3, MANTISSA_WIDTH: 1, FP_ROUND_MODE: 3 }
+
+# Last-stage control pipeline register coverage
+- id: fp32_rne_last_ctrl_pipe
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 23, FP_ROUND_MODE: 0, EN_LAST_CTRL_PIPE: 1 }
+- id: bf16_rne_last_ctrl_pipe
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 7, FP_ROUND_MODE: 0, EN_LAST_CTRL_PIPE: 1 }
+
+# DAZ/FTZ mode coverage
+- id: fp32_rne_daz_ftz
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 23, FP_ROUND_MODE: 0, EN_DAZ_FTZ_MODE: 1 }
+- id: fp32_rtz_daz_ftz
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 23, FP_ROUND_MODE: 1, EN_DAZ_FTZ_MODE: 1 }
+- id: fp32_rtp_daz_ftz
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 23, FP_ROUND_MODE: 2, EN_DAZ_FTZ_MODE: 1 }
+- id: fp32_rtn_daz_ftz
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 23, FP_ROUND_MODE: 3, EN_DAZ_FTZ_MODE: 1 }
+- id: bf16_rne_daz_ftz
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 7, FP_ROUND_MODE: 0, EN_DAZ_FTZ_MODE: 1 }
+- id: fp8_e4m3_rne_daz_ftz
+  params: { EXPONENT_WIDTH: 4, MANTISSA_WIDTH: 3, FP_ROUND_MODE: 0, EN_DAZ_FTZ_MODE: 1 }
+- id: fp4_e2m1_rne_daz_ftz
+  params: { EXPONENT_WIDTH: 2, MANTISSA_WIDTH: 1, FP_ROUND_MODE: 0, EN_DAZ_FTZ_MODE: 1 }
+- id: e1m3_rne_daz_ftz
+  params: { EXPONENT_WIDTH: 1, MANTISSA_WIDTH: 3, FP_ROUND_MODE: 0, EN_DAZ_FTZ_MODE: 1 }
+
+# External synchronous LUT ROM coverage (auto, FP32 k=7 G=5, FP16 quadratic)
+- id: fp32_rne_ext_lut_auto
+  params: { EXPONENT_WIDTH: 8, MANTISSA_WIDTH: 23, FP_ROUND_MODE: 0, EN_EXT_LUT_ROM: 1 }
+- id: fp32_rne_ext_lut_k7_g5
+  params:
+    EXPONENT_WIDTH: 8
+    MANTISSA_WIDTH: 23
+    FP_ROUND_MODE: 0
+    EN_EXT_LUT_ROM: 1
+    EXT_LUT_DEPTH_EXP2: 7
+    EXT_LUT_POLY_TYPE: 2
+    EXT_LUT_GUARD_BITS: 5
+- id: fp32_rne_ext_lut_ctrl_pipe
+  params:
+    EXPONENT_WIDTH: 8
+    MANTISSA_WIDTH: 23
+    FP_ROUND_MODE: 0
+    EN_LAST_CTRL_PIPE: 1
+    EN_EXT_LUT_ROM: 1
+    EXT_LUT_DEPTH_EXP2: 7
+    EXT_LUT_POLY_TYPE: 2
+    EXT_LUT_GUARD_BITS: 5
+- id: fp16_rne_ext_lut_quad_k5
+  params:
+    EXPONENT_WIDTH: 5
+    MANTISSA_WIDTH: 10
+    FP_ROUND_MODE: 0
+    EN_EXT_LUT_ROM: 1
+    EXT_LUT_DEPTH_EXP2: 5
+    EXT_LUT_POLY_TYPE: 2
+    EXT_LUT_GUARD_BITS: 4

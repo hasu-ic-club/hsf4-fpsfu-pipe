@@ -34,7 +34,7 @@ See the [CHANGES](CHANGES.md) file for the full update log.
 
 HSF4 series has variants to support different functions (set) for different usage.
 
-All variants share the same polynomial evaluation, GRS packing, and rounding/packing building blocks. They differ in range reduction, built-in LUT ROM tables, and top-level opcode/exception ports. HSF4ES additionally includes SiLU denominator and Goldschmidt division stages.
+All variants share the same polynomial evaluation, GRS packing, and rounding/packing building blocks. They differ in range reduction, built-in LUT ROM tables, and top-level opcode/exception ports. HSF4ES additionally includes SiLU denominator and Goldschmidt division stages, while HSF4ESM extends HSF4ES with a second operand input and parallel multiplication stages for c*exp(x) and c*SiLU(x).
 
 | Variant | FuseSoC Core | Top Module | Supported Functions | `opcode_in` | Latency | Built-in LUT Entries (T0/T1/T2) | Performance |
 | --- | --- | --- | --- | :---: | :---: | :---: | :---: |
@@ -42,6 +42,7 @@ All variants share the same polynomial evaluation, GRS packing, and rounding/pac
 | **HSF4R** | `hasunosora:arith:fprcp_pipe` | `hsf4r_fprcp_pipe` | `rcp`, `rsqrt` | 1-bit | 5 | 40 / 160 / 320 | [Report](EVALUATION_RESULT_HSF4R.md) |
 | **HSF4E** | `hasunosora:arith:fpexp_pipe` | `hsf4e_fpexp_pipe` | `exp` (natural exponent) | - | 6 | 8 / 32 / 64 | [Report](EVALUATION_RESULT_HSF4E.md) |
 | **HSF4ES** | `hasunosora:arith:fpexpsilu_pipe` | `hsf4es_fpexpsilu_pipe` | `exp`, `SiLU` | 1-bit | 10 | 16 / 64 / 128 (+ 64 / 32 / 64 GS) | [Report](EVALUATION_RESULT_HSF4ES.md) |
+| **HSF4ESM** | `hasunosora:arith:fpexpsilu_scale_pipe` | `hsf4esm_fpexpsilu_scale_pipe` | `c*exp(x)`, `c*SiLU(x)` | 1-bit | 10 | 16 / 64 / 128 (+ 64 / 32 / 64 GS) | [Report](EVALUATION_RESULT_HSF4ESM.md) |
 
 ## Getting Started
 
@@ -127,6 +128,7 @@ uv run pytest -m sim -k "fpsfu_pipe"
 uv run pytest -m sim -k "fprcp_pipe"
 uv run pytest -m sim -k "fpexp_pipe"
 uv run pytest -m sim -k "fpexpsilu_pipe"
+uv run pytest -m sim -k "fpexpsilu_scale_pipe"
 uv run pytest -m sim -k "fp32_rne"
 uv run pytest -m sim -k "fp8"
 uv run pytest -m sim -k "rtn"
@@ -216,24 +218,19 @@ For `synth_dc`, [`proj/scripts/dc/synth.tcl`](proj/scripts/dc/synth.tcl) also re
 
 ## Testing
 
-The regression manifests cover all four variants (189 configurations total: 46 for [`fpsfu_pipe`](proj/tb/cases.yaml), 46 for [`fprcp_pipe`](proj/tb/hsf4r/cases.yaml), 47 for [`fpexp_pipe`](proj/tb/hsf4e/cases.yaml), and 50 for [`fpexpsilu_pipe`](proj/tb/hsf4es/cases.yaml)):
-- 8 formats × 4 rounding modes (32 cases per variant): FP32 (`8:23`), FP16 (`5:10`), BF16 (`8:7`), FP8 E4M3 (`4:3`), FP8 E5M2 (`5:2`), FP4 E2M1 (`2:1`), `E=1` edge (`1:3`), and `M=1` edge (`3:1`)
-- Mid-tier built-in LUT truncation: `e8m15_rne` (`8:15`, TIER2 downward truncation), plus `e5m23_rne` (`5:23`) for `fpexp_pipe` / `fpexpsilu_pipe`, and `e8m12_rne` / `e8m11_rne` (Goldschmidt iteration threshold boundary) for `fpexpsilu_pipe`
-- Last-stage control pipe: `fp32_rne_last_ctrl_pipe` (`EN_LAST_CTRL_PIPE=1`) across all variants, plus `bf16_rne_last_ctrl_pipe` for `fpexpsilu_pipe`
-- DAZ/FTZ mode (8 cases per variant): FP32 (`8:23`) across all 4 rounding modes, plus BF16 (`8:7`), FP8 E4M3 (`4:3`), FP4 E2M1 (`2:1`), and `e1m3` (`1:3`) in RNE
-- External synchronous LUT ROM (4 cases per variant): auto, high-depth `G=5`, control-pipe, and FP16 quadratic (`k=4` / `k=5`)
+The regression suite covers all variants across standard and edge floating-point formats (FP32, FP16, BF16, FP8 E4M3/E5M2, FP4 E2M1, and E=1 / M=1 edge cases), IEEE 754 rounding modes, intermediate LUT tier truncation and Goldschmidt threshold boundaries, DAZ/FTZ mode, last-stage control pipelining, and external synchronous LUT ROM configurations.
 
-Each configuration runs the same 5 Cocotb tests in [`proj/tb/sfu_cocotb_suite.py`](proj/tb/sfu_cocotb_suite.py) against the high-precision `Decimal` reference model [`proj/tb/floating_point.py`](proj/tb/floating_point.py):
+Each configuration runs Cocotb tests against a high-precision Python reference model:
 
-| Test Function | Description |
+| Test | Description |
 | --- | --- |
-| `directed_extremes` | Checks signed zeros, NaNs, infinities, negative `sqrt`/`rsqrt`, exact powers of two, LUT segment boundaries/midpoints, and overflow/underflow edges across all supported opcodes. |
-| `random_binary` | Generates uniform random operand bit patterns and random opcodes across the entire encoding space, including special values. |
-| `random_finite` | Generates finite operands biased toward boundary exponents, active `exp`/`exp2`/`SiLU` domain, and `rcp` subnormal range, with input gaps (`0.85`) and output backpressure (`0.70`). |
-| `exhaustive_small_width` | Checks every operand encoding across all supported opcodes for small formats up to `exhaustive_bits` total width (default `9` bits, covering `fp8_e4m3`, `fp8_e5m2`, `fp4_e2m1`, `e1m3`, and `e3m1`). |
-| `flow_control` | Verifies exact pipeline latency and II = 1 streaming, stall stability and full-capacity buffering under output backpressure (accounting for `EN_LAST_CTRL_PIPE`), and mid-flight reset flushing. |
+| `directed_extremes` | Checks signed zeros, NaNs, infinities, invalid inputs, exact powers of two, LUT segment boundaries/midpoints, and overflow/underflow edges across all supported operations. |
+| `random_binary` | Uniform random operand bit patterns and operations across the full encoding space, including special values. |
+| `random_finite` | Finite operands biased toward boundary exponents and active function domains, with randomized input gaps and output backpressure. |
+| `exhaustive_small_width` | Exhaustively tests all operand encodings (and operand pairs for HSF4ESM) for small formats within the configured bit-width limit. |
+| `flow_control` | Verifies pipeline latency, II = 1 streaming, stall stability and buffering under output backpressure, and mid-flight reset flushing. |
 
-Stimulus profiles (`quick`: 200 random vectors, `default`: 2000, `long`: 100000), `seed`, `reset_cycles`, `clk_period_ns`, `exhaustive_bits`, `max_stall_cycles`, and `min_drain_cycles` are configured in [`test/sim_config.yaml`](test/sim_config.yaml).
+Stimulus profiles, random seed, and timeout settings are configured in [test/sim_config.yaml](test/sim_config.yaml).
 
 ## Known Issues
 Currently, we have not found any known functional issues with this IP core. If you encounter any problems or bugs, please report them by opening an issue in this repository.
